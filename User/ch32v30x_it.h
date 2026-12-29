@@ -14,6 +14,7 @@
 
 #include "debug.h"
 
+extern volatile uint32_t g_ms_tick;
 
 #endif /* __CH32V30x_IT_H */
 

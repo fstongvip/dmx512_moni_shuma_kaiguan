@@ -142,9 +142,10 @@ static u8 DevCfg_CheckParams (const motor_param_cfg_t *p)
 }
 
 /* 读：把当前配置组装成一条 153 字节报文（参数块由 app_mode 按类型填） */
-static void DevCfg_Fill (device_cfg_t *p)
+void DevCfg_Fill(device_cfg_t *p)
 {
     memcpy(p->shebei_name, CFG->shebei_name, sizeof(p->shebei_name));
+    p->shebei_name[sizeof(p->shebei_name) - 1u] = '\0';
     memcpy(p->src_ip,      CFG->src_ip,      sizeof(p->src_ip));
     memcpy(p->mask,        CFG->mask,        sizeof(p->mask));
     memcpy(p->gateway,     CFG->gateway,     sizeof(p->gateway));
@@ -160,16 +161,20 @@ static void DevCfg_Fill (device_cfg_t *p)
 }
 
 /* 写：校验 -> 立即生效 -> 整页落盘；返回 status */
-static u8 DevCfg_Apply (const device_cfg_t *p)
+u8 DevCfg_Apply(const device_cfg_t *p)
 {
     u8 st;
     u8 need_reboot = 0;
-    u8 old_cfg[CFG_LEN];
+    static u8 old_cfg[CFG_LEN];
     u16 need = 16u;
-    motor_param_cfg_t old_param;
-    motor_param_cfg_t new_param;
+    static motor_param_cfg_t old_param;
+    static motor_param_cfg_t new_param;
 
-    if (p->src_ip[0] == 0 || p->src_ip[0] == 255 || p->mask[0] == 0) return DEV_ST_BAD_IP;
+    if (!Cfg_ValidateIp(p->src_ip, 0u) ||
+        !Cfg_ValidateMask(p->mask) ||
+        !Cfg_ValidateIp(p->gateway, 1u)) {
+        return DEV_ST_BAD_IP;
+    }
     if (p->gongzuo_moshi > GONGZUO_MODE_DMX_OUT_NET_IN)              return DEV_ST_BAD_RANGE;
     if (p->shebeileixing != App_GetType())                           return DEV_ST_BAD_RANGE; /* 类型切换用 'T' */
     if (App_GetType() == SHEBEI_TYPE_DIGITAL) need = MOTOR_NUM * 6u;
@@ -191,6 +196,7 @@ static u8 DevCfg_Apply (const device_cfg_t *p)
     }
 
     memcpy(CFG->shebei_name, p->shebei_name, sizeof(p->shebei_name));
+    CFG->shebei_name[sizeof(CFG->shebei_name) - 1u] = '\0';
     memcpy(CFG->src_ip,      p->src_ip,      sizeof(p->src_ip));
     memcpy(CFG->mask,        p->mask,        sizeof(p->mask));
     memcpy(CFG->gateway,     p->gateway,     sizeof(p->gateway));
@@ -201,6 +207,10 @@ static u8 DevCfg_Apply (const device_cfg_t *p)
 
     App_UpdateDmxBase();
     App_ApplyParamBlock(&new_param);
+
+    if (need_reboot) {
+        App_EnterSafeState();
+    }
 
     if(!App_SaveParams())
     {
@@ -218,9 +228,30 @@ static u8 DevCfg_Apply (const device_cfg_t *p)
     return need_reboot ? DEV_ST_NEED_REBOOT : DEV_ST_OK;
 }
 
-/* 恢复出厂：网络配置 + 参数块都回默认（默认类型 = 数码量），需重启生效 */
-static u8 DevCfg_Factory (void)
+/* 切换设备类型（1 开关量 2 模拟量 3 数码量 4 跳泉），写入成功后需重启 */
+u8 DevCfg_SwitchType(u8 new_type)
 {
+    u8 old_type;
+    if (new_type < SHEBEI_TYPE_SWITCH || new_type > SHEBEI_TYPE_TIAOQUAN) {
+        return DEV_ST_BAD_RANGE;
+    }
+    if (new_type == CFG->shebeileixing) {
+        return DEV_ST_OK;
+    }
+    old_type = CFG->shebeileixing;
+    App_EnterSafeState();
+    CFG->shebeileixing = new_type;
+    if (!App_SaveParams()) {
+        CFG->shebeileixing = old_type;
+        return DEV_ST_FLASH_ERR;
+    }
+    return DEV_ST_NEED_REBOOT;
+}
+
+/* 恢复出厂：网络配置 + 参数块都回默认（默认类型 = 数码量），需重启生效 */
+u8 DevCfg_Factory(void)
+{
+    App_EnterSafeState();
     if(!ARTNET_FactoryDefaults()) return DEV_ST_FLASH_ERR;
     App_UpdateDmxBase();
     printf("Factory config restored\r\n");
@@ -357,20 +388,25 @@ void UDP_Debug_Recv(struct _SOCK_INF *socinf, u32 ipaddr, u16 port, u8 *buf, u32
     else if (cmd == 'm' && len >= 3) {
         u8 id  = buf[1];
         u8 val = buf[2];
+        App_TouchControlActivity();
 
         if (t == SHEBEI_TYPE_TIAOQUAN) {
             TqJump(id, val);                       /* 跳泉：直接按方向跳 / 停 */
         } else if (t == SHEBEI_TYPE_SWITCH || t == SHEBEI_TYPE_ANALOG) {
             /* 这两类没有电机，'m' 无意义，忽略 */
         } else if (id < MOTOR_NUM) {
-            dmx_data[DMX_A + id * 6 + 1] = val;
+            if (App_DmxWindowOk()) {
+                dmx_data[DMX_A + id * 6 + 1] = val;
+            }
             if (val == 0) {
                 Stepper_Stop(id);
                 dmx_motors[id]._ZeroState = GUILING_CHENGGONG;
                 /* 置停止锁：不然主循环下一拍又会照 DMX 通道把它重启 */
                 dmx_motors[id].stop_hold = 1;
-                for (int k = 0; k < 5; k++) {
-                    dmx_motors[id].hold_snap[k] = dmx_data[DMX_A + id * 6 + k];
+                if (App_DmxWindowOk()) {
+                    for (int k = 0; k < 5; k++) {
+                        dmx_motors[id].hold_snap[k] = dmx_data[DMX_A + id * 6 + k];
+                    }
                 }
             } else {
                 dmx_motors[id].stop_hold = 0;   /* 顺/逆时针指令 -> 解锁 */
@@ -393,6 +429,7 @@ void UDP_Debug_Recv(struct _SOCK_INF *socinf, u32 ipaddr, u16 port, u8 *buf, u32
     /* 4. 'z' : 数码量=回零 / 跳泉=停止    z:<id>（id 255 = 全部） */
     else if (cmd == 'z' && len >= 2) {
         u8 id = buf[1];
+        App_TouchControlActivity();
 
         if (t == SHEBEI_TYPE_TIAOQUAN) {
             TqJump(id, TQ_DIR_STOP);
@@ -412,6 +449,7 @@ void UDP_Debug_Recv(struct _SOCK_INF *socinf, u32 ipaddr, u16 port, u8 *buf, u32
            起始地址靠后（如 500）+ 16 路会越界写坏后面的全局变量 */
         if (ch >= 1 && ch <= 512 && ((u32)DMX_A + ch - 1u) < 512u) {
             dmx_data[(u32)DMX_A + ch - 1u] = val;
+            App_TouchControlActivity();
         }
     }
     /* 6. 'p' : 修改单个参数 p:<id>,<param_idx>,<val_i32> */
@@ -506,32 +544,34 @@ void UDP_Debug_Recv(struct _SOCK_INF *socinf, u32 ipaddr, u16 port, u8 *buf, u32
         u8 id = buf[1];
 
         if (t == SHEBEI_TYPE_TIAOQUAN) {
-            /* 跳泉：只用 N、V 两列；先在 32 位字段上校验，再缩为 uint16_t。 */
+            /* 跳泉：只用 N、V 两列；先拷进对齐局部变量，避免 RISC-V 非对齐访问。 */
             if (id < MOTOR_NUM) {
-                Motor_Params_Bin_t *p = (Motor_Params_Bin_t *)&buf[2];
-                if(TqSetAxis(id, p->xifen, p->max_speed)) TqMarkParamChanged(id);
+                Motor_Params_Bin_t param;
+                memcpy(&param, &buf[2], sizeof(param));
+                if(TqSetAxis(id, param.xifen, param.max_speed)) TqMarkParamChanged(id);
             }
         } else if (t == SHEBEI_TYPE_SWITCH || t == SHEBEI_TYPE_ANALOG) {
             /* 忽略 */
         } else if (id < MOTOR_NUM) {
-            Motor_Params_Bin_t *p = (Motor_Params_Bin_t *)&buf[2];
-            if(p->xifen >= 800u && p->xifen <= 25600u &&
-               p->max_speed >= 500u && p->max_speed <= 25000u &&
-               p->accel >= 1000u && p->accel <= 50000u &&
-               p->zero_speed >= 300u && p->zero_speed <= 2500u &&
-               p->zero_offset >= -3200 && p->zero_offset <= 3200 &&
-               p->pre_zero_offset >= 0 && p->pre_zero_offset <= 2000 &&
-               p->auto_zero <= 1u)
+            Motor_Params_Bin_t param;
+            memcpy(&param, &buf[2], sizeof(param));
+            if(param.xifen >= 800u && param.xifen <= 25600u &&
+               param.max_speed >= 500u && param.max_speed <= 25000u &&
+               param.accel >= 1000u && param.accel <= 50000u &&
+               param.zero_speed >= 300u && param.zero_speed <= 2500u &&
+               param.zero_offset >= -3200 && param.zero_offset <= 3200 &&
+               param.pre_zero_offset >= 0 && param.pre_zero_offset <= 2000 &&
+               param.auto_zero <= 1u)
             {
                 ShuMa_SetMotorParams(id,
-                                     (uint16_t)p->xifen,
-                                     (float)p->max_speed,
-                                     (float)p->accel,
-                                     (float)p->zero_speed,
-                                     p->zero_offset,
-                                     p->pre_zero_offset,
-                                     p->auto_zero);
-                ShuMa_MarkParamChanged(id);
+                                     (uint16_t)param.xifen,
+                                     (float)param.max_speed,
+                                     (float)param.accel,
+                                     (float)param.zero_speed,
+                                     param.zero_offset,
+                                     param.pre_zero_offset,
+                                     param.auto_zero);
+                ShuMa_SyncParamCache();
             }
         }
     }
@@ -573,38 +613,18 @@ void UDP_Debug_Recv(struct _SOCK_INF *socinf, u32 ipaddr, u16 port, u8 *buf, u32
         s_send_buf[1] = st;
         UDP_Debug_Reply(sockid, ipaddr, port, 2);
     }
-    /* 12. 'T' : 只改设备类型（1 开关量 2 模拟量 3 数码量 4 跳泉），保存后自动重启 */
+    /* 12. 'T' : 只改设备类型（1 开关量 2 模拟量 3 数码量 4 跳泉），保存后非阻塞重启 */
     else if (cmd == 'T' && len >= 2) {
         u8 new_type = buf[1];
-        u8 st = DEV_ST_BAD_RANGE;
-
-        if (new_type >= SHEBEI_TYPE_SWITCH && new_type <= SHEBEI_TYPE_TIAOQUAN) {
-            u8 old_type = CFG->shebeileixing;
-            motor_param_cfg_t defaults = Default_param_cfg;
-            CFG->shebeileixing = new_type;
-
-            /* 类型改变时不沿用旧类型参数，避免数码量/跳泉共享字段被误解释。
-               magic=0 的参数块会让新类型在下次启动采用各自默认值。 */
-            if(ARTNET_SaveConfigEx((const u8 *)&defaults, (u32)sizeof(defaults)))
-            {
-                st = DEV_ST_NEED_REBOOT;
-            }
-            else
-            {
-                CFG->shebeileixing = old_type;
-                st = DEV_ST_FLASH_ERR;
-            }
-        }
+        u8 st = DevCfg_SwitchType(new_type);
 
         s_send_buf[0] = DEV_CMD_ACK;
         s_send_buf[1] = st;
         UDP_Debug_Reply(sockid, ipaddr, port, 2);
 
         if (st == DEV_ST_NEED_REBOOT) {
-            printf("Device type -> %d, restart\r\n", new_type);
-            App_EnterSafeState();
-            Delay_Ms(80);               /* 给网卡把应答发出去的时间 */
-            NVIC_SystemReset();
+            printf("Device type -> %d, schedule restart\r\n", new_type);
+            App_ScheduleReboot(80u);
         }
     }
     /* 13. 'R' : 恢复出厂配置 */
@@ -619,8 +639,6 @@ void UDP_Debug_Recv(struct _SOCK_INF *socinf, u32 ipaddr, u16 port, u8 *buf, u32
         s_send_buf[0] = DEV_CMD_ACK;
         s_send_buf[1] = DEV_ST_OK;
         UDP_Debug_Reply(sockid, ipaddr, port, 2);
-        App_EnterSafeState();
-        Delay_Ms(80);              /* 给网卡把应答发出去的时间 */
-        NVIC_SystemReset();
+        App_ScheduleReboot(80u);
     }
 }

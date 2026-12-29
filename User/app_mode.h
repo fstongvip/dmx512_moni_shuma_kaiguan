@@ -27,6 +27,11 @@ uint8_t App_GetType(void);              /* 当前生效的设备类型（已做�
 void    App_UpdateDmxBase(void);         /* 由 CFG->dmx_start_addr 重算 DMX_A */
 uint8_t App_DmxWindowOk(void);          /* 当前类型所需 DMX 窗口是否合法 */
 void    App_EnterSafeState(void);        /* 停止当前类型全部输出并清空 DMX 数据 */
+void    App_TouchControlActivity(void); /* 网页/UDP 手动控制刷新活动时间，避免被 1s 断线保护清零 */
+uint8_t App_IsFailSafeActive(void);     /* 1 = 当前处于 DMX 超时安全停机态 */
+void    App_ScheduleReboot(uint32_t delay_ms); /* 非阻塞延迟重启（让网络发完应答再复位） */
+uint8_t App_IsRebootPending(void);      /* 1 = 正在等待延迟重启 */
+const char *App_GetResetCause(void);    /* 最近一次复位原因字符串 */
 
 /* 参数块：1/2 类没有运动参数，保留 Flash 里原有的那一块，避免整页擦写时被清零 */
 void    App_FillParamBlock(motor_param_cfg_t *p);

@@ -61,6 +61,7 @@ void ShuMa_SetMotorParams(uint8_t id,
                           uint8_t auto_zero);
 
 /* 参数变更 -> 延迟保存与重初始化机制 */
+void ShuMa_SyncParamCache(void);
 void ShuMa_MarkParamChanged(uint8_t id);
 void ShuMa_ReinitMotor(uint8_t id);
 void ShuMa_RequestReinit(uint8_t id);

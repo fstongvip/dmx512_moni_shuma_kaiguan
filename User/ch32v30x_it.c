@@ -37,11 +37,14 @@ void NMI_Handler(void)
  */
 void HardFault_Handler(void)
 {
-    printf("HardFault_Handler\r\n");
+    /* 故障时若定时器时钟已开启，先屏蔽脉冲与 DMX 发送更新中断，避免带着错误状态继续输出 */
+    if (RCC->APB1PCENR & RCC_APB1Periph_TIM2) TIM2->DMAINTENR &= (uint16_t)~TIM_IT_Update;
+    if (RCC->APB1PCENR & RCC_APB1Periph_TIM6) TIM6->DMAINTENR &= (uint16_t)~TIM_IT_Update;
 
-    printf("mepc  :%08lx\r\n", __get_MEPC());
-    printf("mcause:%08lx\r\n", __get_MCAUSE());
-    printf("mtval :%08lx\r\n", __get_MTVAL());
+    printf("HardFault_Handler\r\n");
+    printf("mepc  :%08lx\r\n", (unsigned long)__get_MEPC());
+    printf("mcause:%08lx\r\n", (unsigned long)__get_MCAUSE());
+    printf("mtval :%08lx\r\n", (unsigned long)__get_MTVAL());
     while(1);
 }
 
@@ -71,14 +74,24 @@ void ETH_IRQHandler(void)
 }
 
 /*********************************************************************
- * @fn      TIM2_IRQHandler
+ * @fn      TIM7_IRQHandler
  *
- * @brief   This function handles TIM2 exception.
+ * @brief   1ms system tick & 10ms WCHNET periodic timer.
  *
  * @return  none
  */
+volatile uint32_t g_ms_tick = 0;
+static uint8_t s_wchnet_div = 0;
+
 void TIM7_IRQHandler(void)
 {
-    WCHNET_TimeIsr(WCHNETTIMERPERIOD);
+    if (TIM_GetITStatus(TIM7, TIM_IT_Update) == RESET) return;
     TIM_ClearITPendingBit(TIM7, TIM_IT_Update);
+
+    g_ms_tick++;
+    if(++s_wchnet_div >= WCHNETTIMERPERIOD)
+    {
+        s_wchnet_div = 0;
+        WCHNET_TimeIsr(WCHNETTIMERPERIOD);
+    }
 }

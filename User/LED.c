@@ -1,12 +1,11 @@
 /*
  * LED.c
  *
- *  Created on: 2023Äê12ÔÂ23ÈÕ
+ *  Created on: 2023ï¿½ï¿½12ï¿½ï¿½23ï¿½ï¿½
  *      Author: 75219
  */
 
 #include "LED.h"
-#include <stdlib.h>
 
 #define APB2PeriphClock RCC_APB2Periph_GPIOE
 #define GPIO GPIOE
@@ -24,23 +23,23 @@ void LED_init(void) {
   GPIO_InitStruct.GPIO_Speed = GPIO_Speed_50MHz;
   GPIO_Init(GPIO, &GPIO_InitStruct);
   GPIO_WriteBit(GPIO, GPIO_Pin_LED1 | GPIO_Pin_LED2, Bit_SET);
-  // ÔËÐÐµÆ¿ªÆô
+  // ï¿½ï¿½ï¿½ÐµÆ¿ï¿½ï¿½ï¿½
   LED_run_set(0);
-  // dmx512¹Ø±Õ
+  // dmx512ï¿½Ø±ï¿½
   LED_alm_set(1);
 }
 void LED_run_set(u8 liang) { GPIO_WriteBit(GPIO, GPIO_Pin_LED1, liang); }
 void LED_alm_set(u8 liang) { GPIO_WriteBit(GPIO, GPIO_Pin_LED2, liang); }
 void LED_alm_shan(void) {
   GPIO_WriteBit(GPIO, GPIO_Pin_LED2,
-                !GPIO_ReadInputDataBit(GPIO, GPIO_Pin_LED2));
+                !GPIO_ReadOutputDataBit(GPIO, GPIO_Pin_LED2));
 }
 void LED_run_shan(void) {
   GPIO_WriteBit(GPIO, GPIO_Pin_LED1,
-                !GPIO_ReadInputDataBit(GPIO, GPIO_Pin_LED1));
-} // if(abs(static_cast<int>(Dmx_update_time-LocalTime)) < 100) ;
+                !GPIO_ReadOutputDataBit(GPIO, GPIO_Pin_LED1));
+}
 void LED_loop(void) {
-  if ((LocalTime - Dmx_update_time) < 100) {
+  if ((uint32_t)(LocalTime - Dmx_update_time) < 100u) {
     LED_alm_set(0);
   } else {
     LED_alm_set(1);

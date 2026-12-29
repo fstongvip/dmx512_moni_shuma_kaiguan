@@ -33,19 +33,10 @@ static uint8_t  s_reinit_mask = 0;
 
 static void Tq_ApplyCfg (uint8_t id);
 
-/* 前 111 字节逐字节异或，初值 0x5A，结果存 check 字节 */
-static uint8_t Param_CheckSum (const motor_param_cfg_t *p) {
-    const uint8_t *raw = (const uint8_t *)p;
-    uint8_t sum = 0x5A;
-    uint32_t i;
-    for (i = 0; i < (uint32_t)(sizeof(motor_param_cfg_t) - 1); i++) sum ^= raw[i];
-    return sum;
-}
-
 static void Tq_LoadParamCfg (void) {
     ARTNET_ReadParam(&s_param_cfg, (uint32_t)sizeof(s_param_cfg));
     if ((s_param_cfg.magic == PARAM_MAGIC) &&
-        (s_param_cfg.check == Param_CheckSum(&s_param_cfg))) {
+        (s_param_cfg.check == ARTNET_ParamChecksum(&s_param_cfg))) {
         s_param_valid = 1;
         printf("TiaoQuan params loaded from flash\r\n");
     } else {
@@ -93,13 +84,13 @@ void TqFillParamBlock (motor_param_cfg_t *p) {
         p->max_speed[i] = tq_axes[i].speed;    /* 第 2 列 = V 速度   */
     }
     p->magic = PARAM_MAGIC;
-    p->check = Param_CheckSum(p);
+    p->check = ARTNET_ParamChecksum(p);
 }
 
 void TqApplyParamBlock (const motor_param_cfg_t *src) {
     s_param_cfg = *src;
     s_param_cfg.magic = PARAM_MAGIC;
-    s_param_cfg.check = Param_CheckSum(&s_param_cfg);
+    s_param_cfg.check = ARTNET_ParamChecksum(&s_param_cfg);
     s_param_valid = 1;
     for (uint8_t i = 0; i < MOTOR_NUM; i++) Tq_ApplyCfg(i);
 }
@@ -121,6 +112,9 @@ uint8_t TqSetAxis(uint8_t id, uint32_t pulses, uint32_t speed)
     tq_axes[id].pulses = (uint16_t)pulses;
     tq_axes[id].speed  = (uint16_t)speed;
     Tq_ApplySpeed(id);
+    /* 同步缓存，避免后续 TqMarkParamChanged/重初始化把新值覆盖回旧 Flash 参数 */
+    TqFillParamBlock(&s_param_cfg);
+    s_param_valid = 1;
     return 1;
 }
 
@@ -133,7 +127,7 @@ uint8_t TqGpioLevel (uint8_t id) {
 }
 
 uint8_t TqDmxDir (uint8_t id) {
-    if (id >= MOTOR_NUM) return TQ_DIR_CW;
+    if (id >= MOTOR_NUM || ((u32)DMX_A + id) >= 512u) return TQ_DIR_CW;
     return (dmx_data[DMX_A + id] >= 128) ? TQ_DIR_CCW : TQ_DIR_CW;
 }
 
@@ -168,7 +162,10 @@ void TqJump (uint8_t id, uint8_t dir) {
 /* ---------------- 延迟重载 / 延迟落盘 ---------------- */
 
 void TqMarkParamChanged (uint8_t id) {
-    TqRequestReinit(id);
+    if (id >= MOTOR_NUM) return;
+    /* 同步运行中参数到 s_param_cfg，防止下拍 Tq_ApplyCfg 覆写刚下发的 N/V */
+    TqFillParamBlock(&s_param_cfg);
+    s_param_valid = 1;
 }
 
 void TqRequestReinit (uint8_t id) {
@@ -196,7 +193,7 @@ static void Tq_HandlePending (void) {
 
     if (s_save_req) {
         if (s_save_frames < 0xFFFF) s_save_frames++;
-        if (((LocalTime - s_save_tick) >= SAVE_DELAY_MS) || (s_save_frames >= SAVE_DELAY_MAX)) {
+        if (((uint32_t)(LocalTime - s_save_tick) >= SAVE_DELAY_MS) || (s_save_frames >= SAVE_DELAY_MAX)) {
             s_save_req = 0;
             if(TqSaveParams()) printf("TiaoQuan params saved\r\n");
         }
@@ -236,6 +233,7 @@ void TqInit (void) {
 }
 
 void TqLoop (void) {
+    u8 dmx_ok = ((u32)DMX_A + (u32)MOTOR_NUM <= 512u) ? 1u : 0u;
     Tq_HandlePending();
 
     for (uint8_t i = 0; i < MOTOR_NUM; i++) {
@@ -255,10 +253,12 @@ void TqLoop (void) {
         }
 
         /* 2) DMX：跨过 128 才触发，避免同一电平持续重发 */
-        uint8_t hi = (dmx_data[DMX_A + i] >= 128) ? 1 : 0;
-        if (hi != s_dmx_last_hi[i]) {
-            s_dmx_last_hi[i] = hi;
-            TqJump(i, hi ? TQ_DIR_CCW : TQ_DIR_CW);
+        if (dmx_ok) {
+            uint8_t hi = (dmx_data[DMX_A + i] >= 128) ? 1 : 0;
+            if (hi != s_dmx_last_hi[i]) {
+                s_dmx_last_hi[i] = hi;
+                TqJump(i, hi ? TQ_DIR_CCW : TQ_DIR_CW);
+            }
         }
     }
 }

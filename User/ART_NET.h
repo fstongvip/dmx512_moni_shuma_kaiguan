@@ -22,7 +22,9 @@
 #define NET_MODULE_CMD_SET        2                     // ������Ϣ
 #define NET_MODULE_CMD_RESET      3                     // �����豸
 
-#define PAGE_WRITE_START_ADDR     ((uint32_t)0x08077F00) // Flash д����ʼ��ַ���4k
+/* CH32V307VCT6 物理 Flash 为 480KB（0x08000000~0x08077FFF），此处取末尾 256B 页；
+ * Ld/Link.ld 限制程序区为 192KB，避免覆盖配置页。移植到 256KB 芯片务必修改此地址！ */
+#define PAGE_WRITE_START_ADDR     ((uint32_t)0x08077F00)
 #define FLASH_PAGE_SIZE           256
 #define CFG_LEN                   93
 #define CHECKCODE1                0x11
@@ -210,10 +212,14 @@ typedef struct {
 // Flash ����
 void CFG_READ(u32 StartAddr, u8 *Buffer, u32 Length);
 void CFG_ERASE(u32 Page_Address, u32 Length);
-FLASH_Status CFG_WRITE(u32 StartAddr, u8 *Buffer, u32 Length);
+FLASH_Status CFG_WRITE(u32 StartAddr, const u8 *Buffer, u32 Length);
 void ARTNET_ReadParam(void *buf, u32 len);                        /* 读取参数块 */
+u8 ARTNET_ParamChecksum(const motor_param_cfg_t *p);               /* 参数块 XOR 校验 */
 u8 ARTNET_SaveConfigEx(const u8 *param, u32 len);                /* 完整写入并回读校验，1=成功 */
 u8 ARTNET_FactoryDefaults(void);                                 /* 默认配置+默认参数，1=成功 */
+u8 Cfg_ValidateIp(const u8 ip[4], u8 allow_zero);                /* IPv4 合法性校验 */
+u8 Cfg_ValidateMask(const u8 mask[4]);                           /* 连续子网掩码校验 */
+u8 Cfg_ValidatePage(const peizhi_cfg_t *c, u8 check_type_range); /* 配置页合法性校验 */
 extern u8 Default_cfg[CFG_LEN];                              /* factory default config page */
 extern const motor_param_cfg_t Default_param_cfg;            /* default 7 params, defined in ART_NET.c */               /* ����ҳ + ������һ��д�� */
 

@@ -11,9 +11,12 @@
 #include "ART_NET.h"
 #include <stdlib.h>
 #include "udp_debug.h"
+#include "app_mode.h"
+#include "ch32v30x_it.h"
+#include "web_server.h"
 
 #define UDP_RECE_BUF_LEN 1472
-#define UDP_SOCKET_BUF_COUNT 3u  /* 配置口、Art-Net、调试口分别使用 Socket 0/1/2 */
+#define UDP_SOCKET_BUF_COUNT 2u  /* 配置口(Socket 0)、Art-Net(Socket 1)；调试口使用独立缓冲 */
 // 全局变量
 u8 SocketId_UDP = 0;
 u8 SocketId_ARTNET = 0;
@@ -24,7 +27,6 @@ u8 MACAddr[6];
 u8 SocketRecvBuf[UDP_SOCKET_BUF_COUNT][UDP_RECE_BUF_LEN];
 u8 Configbuf[CFG_LEN];
 peizhi_cfg_t *CFG = (peizhi_cfg_t *)Configbuf;
-shumaliang_cfg_t *SHUMA_CFG = NULL;
 static T_ArtDmx_t s_artnet_tx;
 T_ArtDmx_t *SendData = &s_artnet_tx;
 u32 artnet_send_dmx_time = 0;
@@ -194,18 +196,26 @@ void TIM7_Init(void)
 
     RCC_APB1PeriphClockCmd(RCC_APB1Periph_TIM7, ENABLE);
 
-    TIM_TimeBaseStructure.TIM_Period = SystemCoreClock / 1000000;
-    TIM_TimeBaseStructure.TIM_Prescaler = WCHNETTIMERPERIOD * 1000 - 1;
+    /* 144MHz / (144 * 1000) = 精确 1ms 节拍；TIM7_IRQHandler 内每 10ms 调一次 WCHNET_TimeIsr */
+    TIM_TimeBaseStructure.TIM_Period = (SystemCoreClock / 1000000u) - 1u;
+    TIM_TimeBaseStructure.TIM_Prescaler = 1000u - 1u;
     TIM_TimeBaseStructure.TIM_ClockDivision = 0;
     TIM_TimeBaseStructure.TIM_CounterMode = TIM_CounterMode_Up;
     TIM_TimeBaseInit(TIM7, &TIM_TimeBaseStructure);
+    TIM_ClearITPendingBit(TIM7, TIM_IT_Update);
     TIM_ITConfig(TIM7, TIM_IT_Update, ENABLE);
 
+    /* 抢占优先级低于 TIM2(1) 与 TIM6(0)，避免 1ms 网络节拍抖动步进脉冲与 DMX 时序 */
+    {
+        NVIC_InitTypeDef nvic = {0};
+        nvic.NVIC_IRQChannel = TIM7_IRQn;
+        nvic.NVIC_IRQChannelPreemptionPriority = 2;
+        nvic.NVIC_IRQChannelSubPriority = 0;
+        nvic.NVIC_IRQChannelCmd = ENABLE;
+        NVIC_Init(&nvic);
+    }
+
     TIM_Cmd(TIM7, ENABLE);
-
-    TIM_ClearITPendingBit(TIM7, TIM_IT_Update);
-
-    NVIC_EnableIRQ(TIM7_IRQn);
 }
 
 u8 ParseConfigbuf(u8 *buf, u32 ipaddr, u32 packet_len)
@@ -236,30 +246,49 @@ u8 ParseConfigbuf(u8 *buf, u32 ipaddr, u32 packet_len)
         return 0;
 
     case NET_MODULE_CMD_SET:
+    {
+        peizhi_cfg_t incoming;
         if(packet_len < sizeof(net_comm_t) || memcmp(net->id, MACAddr, 6) != 0) return 0;
-        memcpy(old_cfg, Configbuf, CFG_LEN);
+        memcpy(&incoming, net->dat, CFG_LEN);
+        incoming.shebei_name[sizeof(incoming.shebei_name) - 1u] = '\0';
+        if(!Cfg_ValidatePage(&incoming, 1u))
+        {
+            printf("UDP50000 SET rejected: invalid config\r\n");
+            return 0;
+        }
         ARTNET_ReadParam(&keep, (u32)sizeof(keep));
+        if(keep.magic != PARAM_MAGIC || keep.check != ARTNET_ParamChecksum(&keep))
+        {
+            keep = Default_param_cfg;
+            keep.magic = PARAM_MAGIC;
+            keep.check = ARTNET_ParamChecksum(&keep);
+        }
+        App_EnterSafeState();
+        memcpy(old_cfg, Configbuf, CFG_LEN);
         net->len = 0;
-        memcpy(Configbuf, net->dat, CFG_LEN);
+        memcpy(Configbuf, &incoming, CFG_LEN);
         if(!ARTNET_SaveConfigEx((const u8 *)&keep, (u32)sizeof(keep)))
         {
             memcpy(Configbuf, old_cfg, CFG_LEN);
+            printf("UDP50000 SET failed: flash write error\r\n");
             return 0; /* 保存失败不重启，避免设备按未落盘配置失联 */
         }
         net->cmd = NET_MODULE_CMD_SET;
         len = sizeof(net_comm_t);
         WCHNET_SocketUdpSendTo(SocketId_UDP, buf, &len, (u8 *)&ipaddr, brocastPort);
-        Delay_Ms(80);
-        return 1;
+        App_ScheduleReboot(80u);
+        return 0;
+    }
 
     case NET_MODULE_CMD_RESET:
         if(memcmp(net->id, MACAddr, 6) != 0) return 0;
+        App_EnterSafeState();
         if(!ARTNET_FactoryDefaults()) return 0;
         net->cmd = NET_MODULE_CMD_RESET;
         len = sizeof(net_comm_t);
         WCHNET_SocketUdpSendTo(SocketId_UDP, buf, &len, (u8 *)&ipaddr, brocastPort);
-        Delay_Ms(80);
-        return 1;
+        App_ScheduleReboot(80u);
+        return 0;
 
     default:
         return 0;
@@ -268,7 +297,9 @@ u8 ParseConfigbuf(u8 *buf, u32 ipaddr, u32 packet_len)
 
 void WCHNET_UdpSRecv(struct _SOCK_INF *socinf, u32 ipaddr, u16 port, u8 *buf, u32 len)
 {
-    if(ParseConfigbuf(buf, ipaddr, len)) NVIC_SystemReset();
+    (void)socinf;
+    (void)port;
+    if(ParseConfigbuf(buf, ipaddr, len)) App_ScheduleReboot(80u);
 }
 
 /*********************************************************************
@@ -304,21 +335,19 @@ void WCHNET_UdpServerRecv(struct _SOCK_INF *socinf, u32 ipaddr, u16 port, u8 *bu
 
             case OP_DMX:
             {
-                T_ArtDmx_t *dmx;
                 u32 dmx_len;
                 const u32 hdr = 18u;
 
-                /* Length 位于偏移 16，短于 18 字节时不能读取 ArtDmx 字段。 */
+                /* Length 位于偏移 16，短于 18 字节时不能读取 ArtDmx 字段；
+                   全部按字节读取，避免 RISC-V 非对齐半字访问异常。 */
                 if(len < hdr || buf[10] != 0u || buf[11] < 14u) break;
-                dmx = (T_ArtDmx_t *)buf;
-                dmx_len = (u32)(((u16)(dmx->Length & 0x00FFu) << 8) |
-                                ((u16)(dmx->Length & 0xFF00u) >> 8));
+                dmx_len = ((u32)buf[16] << 8) | (u32)buf[17];
 
-                if(dmx->Net == 0 && dmx->SubUni == 0 &&
-                   dmx_len > 0 && dmx_len <= (u32)MaxDataLength &&
+                if(buf[15] == 0u && buf[14] == 0u &&
+                   dmx_len > 0u && dmx_len <= (u32)MaxDataLength &&
                    (hdr + dmx_len) <= len)
                 {
-                    memcpy(dmx_data, dmx->Data, dmx_len);
+                    memcpy(dmx_data, buf + hdr, dmx_len);
                     Dmx_update_time = LocalTime;
                 }
             }
@@ -341,7 +370,7 @@ void ART_NET_SEND_DATA(void)
     if(sequence == 0) sequence = 1; /* Art-Net 中 0 表示不启用序号 */
     SendData->Sequence = sequence;
     WCHNET_SocketUdpSendTo(SocketId_ARTNET, (u8 *)SendData, &len, CFG->dest_ip, 6454);
-    artnet_send_dmx_time = LocalTime;
+    artnet_send_dmx_time = g_ms_tick;
 }
 
 /*********************************************************************
@@ -385,7 +414,7 @@ void WCHNET_CreateUdpSocket1(void)
     u8 i = WCHNET_SocketCreat(&SocketId_ARTNET, &inf);
     if(i == WCHNET_ERR_SUCCESS)
     {
-        printf("Art-Net socket created %d\r\n", SocketId_UDP);
+        printf("Art-Net socket created %d\r\n", SocketId_ARTNET);
     }
     else
     {
@@ -424,10 +453,22 @@ void WCHNET_DataLoopback(u8 id)
  */
 void WCHNET_HandleSockInt(u8 socketid, u8 initstat)
 {
+    if(socketid >= WCHNET_MAX_SOCKET_NUM)
+    {
+        return;
+    }
+
     // 注册了 AppCallBack 的 socket（配置口 50000 / Art-Net 6454 / 调试口 8080）
     // 由网络库直接回调处理，这里不能再去回环，否则会重复收发
     if(SocketInf[socketid].AppCallBack != NULL)
     {
+        return;
+    }
+
+    // 内置 Web Server (TCP 80) 由 web_server.c 处理
+    if(SocketInf[socketid].ProtoType == PROTO_TYPE_TCP)
+    {
+        WebServer_HandleSockInt(socketid, initstat);
         return;
     }
 
@@ -447,18 +488,28 @@ void WCHNET_HandleSockInt(u8 socketid, u8 initstat)
  */
 void WCHNET_HandleGlobalInt(void)
 {
+    static uint32_t s_last_unreach_log = 0;
+    static uint32_t s_last_conflict_log = 0;
     u8 intstat;
     u8 socketint;
     u16 i;
 
     intstat = WCHNET_GetGlobalInt();  // get global interrupt flag
-    if(intstat & GINT_STAT_UNREACH)   // Unreachable interrupt
+    if(intstat & GINT_STAT_UNREACH)   // Unreachable interrupt（节流打印，防洪水阻塞）
     {
-        printf("GINT_STAT_UNREACH (check peer ip / port 6454 Art-Net / 8080 UDP debug)\r\n");
+        if((uint32_t)(g_ms_tick - s_last_unreach_log) >= 2000u)
+        {
+            s_last_unreach_log = g_ms_tick;
+            printf("GINT_STAT_UNREACH\r\n");
+        }
     }
-    if(intstat & GINT_STAT_IP_CONFLI)  // IP conflict
+    if(intstat & GINT_STAT_IP_CONFLI)  // IP conflict（节流打印）
     {
-        printf("GINT_STAT_IP_CONFLI\r\n");
+        if((uint32_t)(g_ms_tick - s_last_conflict_log) >= 2000u)
+        {
+            s_last_conflict_log = g_ms_tick;
+            printf("GINT_STAT_IP_CONFLI\r\n");
+        }
     }
     if(intstat & GINT_STAT_PHY_CHANGE)  // PHY status change
     {
@@ -486,9 +537,11 @@ void CFG_READ(u32 StartAddr, u8 *Buffer, u32 Length)
     u32 i = 0;
     u32 w;
 
+    if(Buffer == NULL || Length == 0) return;
+
     while(i < Length)
     {
-        w = (*(u32 *)address);
+        w = (*(volatile u32 *)address);
         Buffer[i] = (u8)(w & 0xFF);
         if(i + 1 < Length)
             Buffer[i + 1] = (u8)((w >> 8) & 0xFF);
@@ -518,24 +571,24 @@ void CFG_ERASE(uint32_t Page_Address, u32 Length)
 /* 逐字节写：源指针同样可能非对齐（见 CFG_READ 注释），
    先拼到一个 4 字节对齐的临时字再 FLASH_ProgramWord，
    不足 4 字节的尾巴补 0xFF（保持擦除态）。 */
-FLASH_Status CFG_WRITE(u32 StartAddr, u8 *Buffer, u32 Length)
+FLASH_Status CFG_WRITE(u32 StartAddr, const u8 *Buffer, u32 Length)
 {
     u32 address = StartAddr;
     u32 i = 0;
-    u32 j;
-    u8 *src = Buffer;
-    __attribute__((aligned(4))) u8 word[4];
     FLASH_Status FLASHStatus = FLASH_COMPLETE;
+
+    if(Buffer == NULL || Length == 0) return FLASH_COMPLETE;
 
     FLASH_Unlock();
     while((i < Length) && (FLASHStatus == FLASH_COMPLETE))
     {
-        for(j = 0; j < 4; j++)
+        u32 word_value = 0xFFFFFFFFu;
+        u32 j;
+        for(j = 0; j < 4 && (i + j) < Length; j++)
         {
-            word[j] = ((i + j) < Length) ? src[i + j] : 0xFF;
+            word_value &= ~(0xFFu << (j * 8u));
+            word_value |= ((u32)Buffer[i + j]) << (j * 8u);
         }
-        u32 word_value;
-        memcpy(&word_value, word, sizeof(word_value));
         FLASHStatus = FLASH_ProgramWord(address, word_value);
         address += 4;
         i += 4;
@@ -561,7 +614,7 @@ u8 ARTNET_SaveConfig(void)
     return ARTNET_SaveConfigEx(NULL, 0);
 }
 
-static u8 ARTNET_ParamChecksum(const motor_param_cfg_t *p)
+u8 ARTNET_ParamChecksum(const motor_param_cfg_t *p)
 {
     const u8 *raw = (const u8 *)p;
     u8 sum = 0x5A;
@@ -570,31 +623,115 @@ static u8 ARTNET_ParamChecksum(const motor_param_cfg_t *p)
     return sum;
 }
 
-/* 配置与参数必须在同一页内完整写入、完整回读；任何一步失败都返回 0。 */
+u8 Cfg_ValidateIp(const u8 ip[4], u8 allow_zero)
+{
+    if(ip == NULL) return 0;
+    if(ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] == 0) return allow_zero ? 1u : 0u;
+    if(ip[0] == 0 || ip[0] == 127 || ip[0] >= 224) return 0;
+    if(ip[3] == 0 || ip[3] == 255) return 0;
+    return 1u;
+}
+
+u8 Cfg_ValidateMask(const u8 mask[4])
+{
+    u32 m, inv;
+    if(mask == NULL) return 0;
+    m = ((u32)mask[0] << 24) | ((u32)mask[1] << 16) | ((u32)mask[2] << 8) | (u32)mask[3];
+    if(m == 0u || m == 0xFFFFFFFFu) return 0;
+    inv = ~m;
+    /* 合法连续子网掩码取反后应为 2^k - 1，即 inv & (inv + 1) == 0 */
+    return ((inv & (inv + 1u)) == 0u) ? 1u : 0u;
+}
+
+u8 Cfg_ValidatePage(const peizhi_cfg_t *c, u8 check_type_range)
+{
+    u16 start;
+    if(c == NULL) return 0;
+    if(!Cfg_ValidateIp(c->src_ip, 0u)) return 0;
+    if(!Cfg_ValidateMask(c->mask)) return 0;
+    if(!Cfg_ValidateIp(c->gateway, 1u)) return 0;
+    if(c->gongzuo_moshi > GONGZUO_MODE_DMX_OUT_NET_IN) return 0;
+    if(check_type_range &&
+       (c->shebeileixing < SHEBEI_TYPE_SWITCH || c->shebeileixing > SHEBEI_TYPE_TIAOQUAN))
+        return 0;
+    start = (u16)(((u16)c->dmx_start_addr[1] << 8) | c->dmx_start_addr[0]);
+    if(start < 1u || start > 512u) return 0;
+    return 1u;
+}
+
+/* 配置与参数必须在同一页内完整写入、完整回读；任何一步失败都返回 0。
+   增加未变更跳过与最小写间隔保护，避免异常重试耗尽片内 Flash 寿命。 */
+static uint32_t s_last_flash_save_ms = 0;
+static u8 s_flash_save_done_once = 0;
+
 u8 ARTNET_SaveConfigEx(const u8 *param, u32 len)
 {
     static u8 s_chk[sizeof(motor_param_cfg_t)] __attribute__((aligned(4)));
     FLASH_Status status = FLASH_COMPLETE;
     u8 ok = 1;
+    u8 same_cfg = 0;
+    u8 same_param = 1;
 
     if((param == NULL && len != 0) || len > sizeof(motor_param_cfg_t) ||
        (PARAM_OFFSET_IN_PAGE + len) > FLASH_PAGE_SIZE) return 0;
 
     CFG->cfg_flag[0] = CHECKCODE1;
     CFG->cfg_flag[1] = CHECKCODE2;
+    CFG->shebei_name[sizeof(CFG->shebei_name) - 1u] = '\0';
 
-    RCC->CFGR0 |= (uint32_t)RCC_HPRE_DIV2;
-    Delay_Init();
-    USART_Printf_Init(115200);
+    /* 若 Flash 里内容已完全一致，直接跳过擦写 */
+    CFG_READ(PAGE_WRITE_START_ADDR, s_chk, CFG_LEN);
+    same_cfg = (memcmp(s_chk, Configbuf, CFG_LEN) == 0) ? 1u : 0u;
+    if(param != NULL && len > 0)
+    {
+        CFG_READ(PAGE_WRITE_START_ADDR + PARAM_OFFSET_IN_PAGE, s_chk, len);
+        same_param = (memcmp(s_chk, param, len) == 0) ? 1u : 0u;
+    }
+    if(same_cfg && same_param) return 1u;
 
-    CFG_ERASE(PAGE_WRITE_START_ADDR, FLASH_PAGE_SIZE);
-    status = CFG_WRITE(PAGE_WRITE_START_ADDR, Configbuf, CFG_LEN);
-    if(status == FLASH_COMPLETE && param != NULL && len > 0)
-        status = CFG_WRITE(PAGE_WRITE_START_ADDR + PARAM_OFFSET_IN_PAGE, (u8 *)param, len);
+    /* 写盘冷却限制（2s）：防止上位机异常重试/洪水包刷爆 Flash */
+    if(s_flash_save_done_once && (uint32_t)(g_ms_tick - s_last_flash_save_ms) < 2000u)
+    {
+        printf("Flash save rate-limited\r\n");
+        return 0;
+    }
 
-    RCC->CFGR0 &= ~(uint32_t)RCC_HPRE_DIV2;
-    Delay_Init();
-    USART_Printf_Init(115200);
+    IWDG_ReloadCounter();
+    /* 擦写期间屏蔽已开启时钟的 TIM2/TIM6/TIM7 更新中断，并屏蔽 ETH/DMX 相关 NVIC，
+       防止半频时钟下发生外设中断或访问未开时钟寄存器。 */
+    {
+        uint32_t apb1_en = RCC->APB1PCENR;
+        uint16_t tim2_ie = (apb1_en & RCC_APB1Periph_TIM2) ? (TIM2->DMAINTENR & TIM_IT_Update) : 0u;
+        uint16_t tim6_ie = (apb1_en & RCC_APB1Periph_TIM6) ? (TIM6->DMAINTENR & TIM_IT_Update) : 0u;
+        uint16_t tim7_ie = (apb1_en & RCC_APB1Periph_TIM7) ? (TIM7->DMAINTENR & TIM_IT_Update) : 0u;
+        uint32_t eth_en  = NVIC_GetStatusIRQ(ETH_IRQn);
+        uint32_t u4_en   = NVIC_GetStatusIRQ(UART4_IRQn);
+        uint32_t dma_en  = NVIC_GetStatusIRQ(DMA2_Channel3_IRQn);
+
+        if(tim2_ie) TIM2->DMAINTENR &= (uint16_t)~TIM_IT_Update;
+        if(tim6_ie) TIM6->DMAINTENR &= (uint16_t)~TIM_IT_Update;
+        if(tim7_ie) TIM7->DMAINTENR &= (uint16_t)~TIM_IT_Update;
+        if(eth_en)  NVIC_DisableIRQ(ETH_IRQn);
+        if(u4_en)   NVIC_DisableIRQ(UART4_IRQn);
+        if(dma_en)  NVIC_DisableIRQ(DMA2_Channel3_IRQn);
+
+        RCC->CFGR0 |= (uint32_t)RCC_HPRE_DIV2;
+
+        CFG_ERASE(PAGE_WRITE_START_ADDR, FLASH_PAGE_SIZE);
+        status = CFG_WRITE(PAGE_WRITE_START_ADDR, Configbuf, CFG_LEN);
+        if(status == FLASH_COMPLETE && param != NULL && len > 0)
+            status = CFG_WRITE(PAGE_WRITE_START_ADDR + PARAM_OFFSET_IN_PAGE, param, len);
+
+        RCC->CFGR0 &= ~(uint32_t)RCC_HPRE_DIV2;
+
+        if(dma_en)  NVIC_EnableIRQ(DMA2_Channel3_IRQn);
+        if(u4_en)   NVIC_EnableIRQ(UART4_IRQn);
+        if(eth_en)  NVIC_EnableIRQ(ETH_IRQn);
+        if(tim7_ie) TIM7->DMAINTENR |= TIM_IT_Update;
+        if(tim6_ie) TIM6->DMAINTENR |= TIM_IT_Update;
+        if(tim2_ie) TIM2->DMAINTENR |= TIM_IT_Update;
+    }
+    IWDG_ReloadCounter();
 
     if(status != FLASH_COMPLETE) ok = 0;
     CFG_READ(PAGE_WRITE_START_ADDR, s_chk, CFG_LEN);
@@ -605,6 +742,9 @@ u8 ARTNET_SaveConfigEx(const u8 *param, u32 len)
         CFG_READ(PAGE_WRITE_START_ADDR + PARAM_OFFSET_IN_PAGE, s_chk, len);
         if(memcmp(s_chk, param, len) != 0) ok = 0;
     }
+
+    s_flash_save_done_once = 1u;
+    s_last_flash_save_ms = g_ms_tick;
 
     if(!ok) printf("Flash save/verify FAILED\r\n");
     return ok;
@@ -698,20 +838,16 @@ void ARTNET_Init(void)
         WCHNET_CreateUdpSocket1();
         printf("Art-Net UDP socket OK\r\n");
     }
+    WebServer_Init();
     if(CFG->shebeileixing == SHEBEI_TYPE_DIGITAL || CFG->shebeileixing == SHEBEI_TYPE_TIAOQUAN)
     {
         SM_CFG = (shumaliang_cfg_t *)CFG->peizhixinxi;
         // memcpy(SM_CFG,CFG->peizhixinxi,41);
     }
-    ArtPollReply[10] = IPAddr[0];
-    ArtPollReply[11] = IPAddr[1];
-    ArtPollReply[12] = IPAddr[2];
-    ArtPollReply[13] = IPAddr[3];
+    memcpy(&ArtPollReply[10], IPAddr, 4);
+    memcpy(&ArtPollReply[201], MACAddr, 6);
     /* 原代码把 IP 写到 [200..203]（那是 Style + MAC 前 3 字节，属笔误），改写到标准 BindIp 位置 [207..210] */
-    ArtPollReply[207] = IPAddr[0];
-    ArtPollReply[208] = IPAddr[1];
-    ArtPollReply[209] = IPAddr[2];
-    ArtPollReply[210] = IPAddr[3];
+    memcpy(&ArtPollReply[207], IPAddr, 4);
     memset(&s_artnet_tx, 0, sizeof(s_artnet_tx));
     memcpy(SendData->ID, "Art-Net", 8);
     SendData->OpCode = OP_DMX;
@@ -722,7 +858,6 @@ void ARTNET_Init(void)
     SendData->SubUni = 0;
     SendData->Net = 0;
     SendData->Length = ((512 & 0xFF) << 8) | (512 >> 8);
-    ;
 }
 
 void ARTNET_LOOP(void)
@@ -732,16 +867,17 @@ void ARTNET_LOOP(void)
     {
         WCHNET_HandleGlobalInt();
     }
+    WebServer_Poll();
     if(CFG->gongzuo_moshi == GONGZUO_MODE_DMX_IN_NET_OUT)
     {
-        if((LocalTime - artnet_send_dmx_time) > 30)
+        if((uint32_t)(g_ms_tick - artnet_send_dmx_time) > 30u)
         {
             ART_NET_SEND_DATA();
         }
     }
-    if(LocalTime - xintiaotime > 2000)
+    if((uint32_t)(g_ms_tick - xintiaotime) > 2000u)
     {
-        xintiaotime = LocalTime;
+        xintiaotime = g_ms_tick;
         u8 buf[] = "T";
         u32 len = sizeof(buf);
         WCHNET_SocketUdpSendTo(SocketId_UDP, buf, &len, brocastIp, brocastPort);

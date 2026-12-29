@@ -29,31 +29,26 @@ static uint8_t s_save_req = 0;
 static uint32_t s_save_tick = 0;
 static uint16_t s_save_frames = 0;
 
+static const uint16_t s_zero_pin[MOTOR_NUM] = {
+    GPIO_Pin_15, GPIO_Pin_14, GPIO_Pin_13, GPIO_Pin_12,
+    GPIO_Pin_11, GPIO_Pin_10, GPIO_Pin_9,  GPIO_Pin_8
+};
+
 // 读取原始引脚电平
 static u8 lingdian_raw (u8 biaohao) {
-    u8 a = 0;
-    switch (biaohao) {
-    case 0: a = GPIO_ReadInputDataBit (GPIOE, GPIO_Pin_15); break;
-    case 1: a = GPIO_ReadInputDataBit (GPIOE, GPIO_Pin_14); break;
-    case 2: a = GPIO_ReadInputDataBit (GPIOE, GPIO_Pin_13); break;
-    case 3: a = GPIO_ReadInputDataBit (GPIOE, GPIO_Pin_12); break;
-    case 4: a = GPIO_ReadInputDataBit (GPIOE, GPIO_Pin_11); break;
-    case 5: a = GPIO_ReadInputDataBit (GPIOE, GPIO_Pin_10); break;
-    case 6: a = GPIO_ReadInputDataBit (GPIOE, GPIO_Pin_9); break;
-    case 7: a = GPIO_ReadInputDataBit (GPIOE, GPIO_Pin_8); break;
-    default: break;
-    }
-    return !a;  // 遮挡接地返回 1
+    if (biaohao >= MOTOR_NUM) return 0;
+    return GPIO_ReadInputDataBit (GPIOE, s_zero_pin[biaohao]) ? 0u : 1u;  // 遮挡接地返回 1
 }
 
 // 稳定滤波输入
 static u8 lingdian_filtered (u8 biaohao) {
+    if (biaohao >= MOTOR_NUM) return 0;
     if (lingdian_raw (biaohao)) {
         if (sensor_filter_cnt[biaohao] < 3) sensor_filter_cnt[biaohao]++;
     } else {
         if (sensor_filter_cnt[biaohao] > 0) sensor_filter_cnt[biaohao]--;
     }
-    return (sensor_filter_cnt[biaohao] >= 3) ? 1 : 0;
+    return (sensor_filter_cnt[biaohao] >= 3) ? 1u : 0u;
 }
 
 /* 位置边界函数 */
@@ -121,8 +116,12 @@ void ShuMa_SetMotorParams(uint8_t id,
 
     // 1. 关停并同步底层 Stepper 的最大速度和加速度（刹车 decel 自动配置为 1.25 倍加速）
     Stepper_Stop(id);
-    dm->_maxSpeed = (max_spd >= 500.0f) ? max_spd : 25000.0f;
-    dm->_accel    = (accel >= 500.0f) ? accel : 5000.0f;
+    if (max_spd < 500.0f)    max_spd = 25000.0f;
+    if (max_spd > 25000.0f)  max_spd = 25000.0f;
+    if (accel < 500.0f)      accel = 5000.0f;
+    if (accel > 50000.0f)    accel = 50000.0f;
+    dm->_maxSpeed = max_spd;
+    dm->_accel    = accel;
     Stepper_SetParam(id, dm->_maxSpeed, dm->_accel, dm->_accel * 1.25f);
 
     // 2. 细分与换算比例配置
@@ -131,7 +130,9 @@ void ShuMa_SetMotorParams(uint8_t id,
     dm->_xishu  = (float)dm->_maxPos / 65535.0f;
 
     // 3. 归零相关参数装载
-    dm->_ZeroSpeed       = (zero_spd > 100.0f) ? zero_spd : 1000.0f;
+    if (zero_spd <= 100.0f)  zero_spd = 1000.0f;
+    if (zero_spd > 2500.0f)  zero_spd = 2500.0f;
+    dm->_ZeroSpeed       = zero_spd;
     dm->zero_offset      = zero_off;
     dm->pre_zero_offset  = pre_zero_off;
     dm->auto_zero        = auto_zero;
@@ -156,20 +157,11 @@ void ShuMa_SetMotorParams(uint8_t id,
 static __attribute__((aligned(4))) motor_param_cfg_t s_param_cfg;
 static u8 s_param_valid = 0;
 
-/* 前 111 字节逐字节异或，初值 0x5A，结果存到 check 字节 */
-static u8 Param_CheckSum (const motor_param_cfg_t *p) {
-    const u8 *raw = (const u8 *)p;
-    u8 sum = 0x5A;
-    u32 i;
-    for (i = 0; i < (u32)(sizeof(motor_param_cfg_t) - 1); i++) sum ^= raw[i];
-    return sum;
-}
-
 /* 开机从 Flash 读参数块：magic 或校验不对，就退回老配置页 + 默认值 */
 static void ShuMa_LoadParamCfg (void) {
     ARTNET_ReadParam(&s_param_cfg, (u32)sizeof(s_param_cfg));
     if ((s_param_cfg.magic == PARAM_MAGIC) &&
-        (s_param_cfg.check == Param_CheckSum(&s_param_cfg))) {
+        (s_param_cfg.check == ARTNET_ParamChecksum(&s_param_cfg))) {
         s_param_valid = 1;
         printf("Motor params loaded from flash\r\n");
     } else {
@@ -184,6 +176,7 @@ static void ShuMa_ApplyCfg (uint8_t id);   /* 前向声明：ApplyParamBlock 会
 /* 把 8 路当前 7 项参数填进参数块（含 magic / 校验，并同步老配置页兼容字段） */
 void ShuMa_FillParamBlock (motor_param_cfg_t *p) {
     u8 i;
+    memset(p, 0, sizeof(*p));
     for (i = 0; i < MOTOR_NUM; i++) {
         p->xifen[i]           = (u16)dmx_motors[i]._maxPos;
         p->max_speed[i]       = (u16)dmx_motors[i]._maxSpeed;
@@ -204,7 +197,7 @@ void ShuMa_FillParamBlock (motor_param_cfg_t *p) {
         }
     }
     p->magic = PARAM_MAGIC;
-    p->check = Param_CheckSum(p);
+    p->check = ARTNET_ParamChecksum(p);
 }
 
 /* 整块覆盖：配置工具写入后立即生效（不动 Flash，落盘由 SaveParams 负责） */
@@ -212,7 +205,7 @@ void ShuMa_ApplyParamBlock (const motor_param_cfg_t *src) {
     u8 i;
     s_param_cfg = *src;
     s_param_cfg.magic = PARAM_MAGIC;
-    s_param_cfg.check = Param_CheckSum(&s_param_cfg);
+    s_param_cfg.check = ARTNET_ParamChecksum(&s_param_cfg);
     s_param_valid = 1;
     for (i = 0; i < MOTOR_NUM; i++) {
         ShuMa_ApplyCfg(i);
@@ -275,7 +268,9 @@ void ShuMaInit (void) {
     for (uint8_t i = 0; i < MOTOR_NUM; i++) {
         sensor_filter_cnt[i] = 0;
         ShuMa_ApplyCfg(i);
-        dmx_data[DMX_A + i * 6 + 4] = 128;
+        if ((u32)DMX_A + (u32)(i * 6u + 4u) < 512u) {
+            dmx_data[DMX_A + i * 6 + 4] = 128;
+        }
     }
 }
 
@@ -459,8 +454,15 @@ void ShuMa_ReinitMotor (uint8_t id) {
     ShuMa_ApplyCfg(id);
 }
 
+void ShuMa_SyncParamCache (void) {
+    ShuMa_FillParamBlock(&s_param_cfg);
+    s_param_valid = 1;
+}
+
 void ShuMa_MarkParamChanged (uint8_t id) {
     if (id >= MOTOR_NUM) return;
+    /* 同步当前运行时参数到 s_param_cfg，防止 300ms 延迟重初始化时被旧 Flash 参数覆盖 */
+    ShuMa_SyncParamCache();
     s_dirty_mask |= (uint8_t)(1u << id);
     s_dirty_tick = LocalTime;
     s_dirty_frames = 0;
@@ -491,7 +493,7 @@ static void ShuMa_HandlePending (void) {
 
     if (s_dirty_mask) {
         if (s_dirty_frames < 0xFFFF) s_dirty_frames++;
-        if (((LocalTime - s_dirty_tick) >= PARAM_SETTLE_MS) || (s_dirty_frames >= PARAM_SETTLE_MAX)) {
+        if (((uint32_t)(LocalTime - s_dirty_tick) >= PARAM_SETTLE_MS) || (s_dirty_frames >= PARAM_SETTLE_MAX)) {
             uint8_t mask = s_dirty_mask;
             s_dirty_mask = 0;
             for (uint8_t i = 0; i < MOTOR_NUM; i++) {
@@ -503,7 +505,7 @@ static void ShuMa_HandlePending (void) {
     if (s_save_req) {
         if (s_save_frames < 0xFFFF) s_save_frames++;
         if (s_reinit_mask == 0 && s_dirty_mask == 0 &&
-            (((LocalTime - s_save_tick) >= SAVE_DELAY_MS) || (s_save_frames >= SAVE_DELAY_MAX))) {
+            (((uint32_t)(LocalTime - s_save_tick) >= SAVE_DELAY_MS) || (s_save_frames >= SAVE_DELAY_MAX))) {
             s_save_req = 0;
             if(ShuMa_SaveParams()) printf("ShuMa params saved\r\n");
         }
@@ -521,28 +523,32 @@ static void ShuMa_WrapContinuous (uint8_t id) {
     int32_t pos  = m->current_pos;
     if (pos >= -half && pos <= half) return;
 
-    TIM_ITConfig (TIM2, TIM_IT_Update, DISABLE);
-    pos = m->current_pos;
-    int32_t off = pos + half;
-    off %= span;
-    if (off < 0) off += span;
-    m->current_pos = off - half;
-    TIM_ITConfig (TIM2, TIM_IT_Update, ENABLE);
+    {
+        uint16_t tim2_ie = TIM2->DMAINTENR & TIM_IT_Update;
+        TIM2->DMAINTENR &= (uint16_t)~TIM_IT_Update;
+        pos = m->current_pos;
+        int32_t off = pos + half;
+        off %= span;
+        if (off < 0) off += span;
+        m->current_pos = off - half;
+        if (tim2_ie) TIM2->DMAINTENR |= TIM_IT_Update;
+    }
 }
 
 // 主循环入口
 void ShuMaLoop (void) {
+    u8 dmx_ok = ((u32)DMX_A + (u32)(MOTOR_NUM * 6u) <= 512u) ? 1u : 0u;
     ShuMa_HandlePending();
 
     for (uint8_t i = 0; i < MOTOR_NUM; i++) {
         // 1. 连续旋转防溢出
         ShuMa_WrapContinuous (i);
 
-        // 3. 滤波输入
+        // 2. 滤波输入
         uint8_t stable_sensor = lingdian_filtered (i);
 
-        // 4. 归零与控制推进
-        if (Process_Zeroing (i, stable_sensor)) {
+        // 3. 归零与控制推进
+        if (dmx_ok && Process_Zeroing (i, stable_sensor)) {
             Process_DMX_Control (i, &dmx_data[DMX_A + i * 6]);
         }
     }

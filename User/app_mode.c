@@ -6,6 +6,8 @@
 #include "moniliang.h"       /* 模拟量：MoNiInit   / MoNiLoop   */
 #include "ART_NET.h"
 #include "LED.h"
+#include "motor_led.h"
+#include "ch32v30x_it.h"
 #include "debug.h"
 #include <string.h>
 
@@ -19,11 +21,66 @@ extern uint32_t volatile LocalTime;
 /* 各类型的节拍（沿用四份老固件里原来用的值，别改） */
 #define APP_PLAN_MS   5u                    /* 步进速度规划 */
 #define APP_FAST_MS   10u                   /* 跳泉：零位针 / DMX 响应 + 指示灯 */
+#define APP_MLED_MS   20u                   /* 8 路步进双灯状态刷新 */
 #define APP_SLOW_MS   30u                   /* 开关量 / 模拟量 / 数码量 */
 
 static uint8_t s_type = SHEBEI_TYPE_DIGITAL;
 static uint8_t s_dmx_fail_active = 0;
+static uint8_t s_reboot_pending = 0;
+static uint32_t s_reboot_start_ms = 0;
+static uint32_t s_reboot_delay_ms = 0;
+static const char *s_reset_cause = "POR";
 #define APP_DMX_TIMEOUT_MS 1000u
+
+static void App_CaptureResetCause(void)
+{
+    if (RCC_GetFlagStatus(RCC_FLAG_IWDGRST) != RESET)      s_reset_cause = "IWDG";
+    else if (RCC_GetFlagStatus(RCC_FLAG_WWDGRST) != RESET) s_reset_cause = "WWDG";
+    else if (RCC_GetFlagStatus(RCC_FLAG_SFTRST) != RESET)  s_reset_cause = "SFT";
+    else if (RCC_GetFlagStatus(RCC_FLAG_LPWRRST) != RESET) s_reset_cause = "LPWR";
+    else if (RCC_GetFlagStatus(RCC_FLAG_PORRST) != RESET)  s_reset_cause = "POR";
+    else if (RCC_GetFlagStatus(RCC_FLAG_PINRST) != RESET)  s_reset_cause = "PIN";
+    else                                                   s_reset_cause = "UNK";
+    RCC_ClearFlag();
+}
+
+const char *App_GetResetCause(void)
+{
+    return s_reset_cause;
+}
+
+void App_TouchControlActivity(void)
+{
+    Dmx_update_time = LocalTime;
+    s_dmx_fail_active = 0;
+}
+
+uint8_t App_IsFailSafeActive(void)
+{
+    return s_dmx_fail_active;
+}
+
+void App_ScheduleReboot(uint32_t delay_ms)
+{
+    s_reboot_start_ms = g_ms_tick;
+    s_reboot_delay_ms = delay_ms;
+    s_reboot_pending = 1;
+}
+
+uint8_t App_IsRebootPending(void)
+{
+    return s_reboot_pending;
+}
+
+static void App_ServicePendingReboot(void)
+{
+    if (!s_reboot_pending) return;
+    if ((uint32_t)(g_ms_tick - s_reboot_start_ms) >= s_reboot_delay_ms) {
+        s_reboot_pending = 0;
+        App_EnterSafeState();
+        NVIC_SystemReset();
+    }
+}
 
 void App_EnterSafeState(void)
 {
@@ -96,38 +153,47 @@ u8 App_DmxWindowOk (void) {
 /* ARTNET_Init() 已经把 Flash 里的配置读进 CFG，这里按类型只初始化一套模块：
  * 四种类型的引脚 / 定时器互相冲突，绝对不能在同一个板子上全初始化。 */
 void App_Init (void) {
+    App_CaptureResetCause();
     s_type = App_NormalizeType(CFG->shebeileixing);
     App_UpdateDmxBase();
 
-    printf("App: device type = %d\r\n", s_type);
+    printf("App: device type = %d, reset = %s\r\n", s_type, s_reset_cause);
 
     switch (s_type) {
     case SHEBEI_TYPE_SWITCH:   KaiGuanInit(); break;
     case SHEBEI_TYPE_ANALOG:   MoNiInit();    break;
-    case SHEBEI_TYPE_TIAOQUAN: TqInit();      break;
-    case SHEBEI_TYPE_DIGITAL:  ShuMaInit();   break;
+    case SHEBEI_TYPE_TIAOQUAN: TqInit();    MotorLed_Init(); break;
+    case SHEBEI_TYPE_DIGITAL:  ShuMaInit(); MotorLed_Init(); break;
     default:                                  break;   /* 未定义：只跑网络 */
     }
 }
 
 /* ==================== 定时小工具（循环里用，不带类型判断） ==================== */
 
-/* 5ms 到点：跑 8 路步进速度规划。dt 用真实经过时间算，节拍抖动不会影响速度曲线 */
+/* 5ms 到点：使用 1ms 精确时基 g_ms_tick 跑 8 路步进速度规划 */
 static void App_PlanTick (uint32_t *t) {
-    uint32_t span;
-    if ((uint32_t)(LocalTime - *t) < APP_PLAN_MS) return;
-    span = (uint32_t)(LocalTime - *t);
+    uint32_t now = g_ms_tick;
+    uint32_t span = (uint32_t)(now - *t);
+    if (span < APP_PLAN_MS) return;
     *t += span;                                  /* 累加而不是赋值，避免长期漂移 */
+    if (span > 50u) span = 50u;
     for (uint8_t i = 0; i < MOTOR_NUM; i++) {
         Stepper_Plan_Update(i, (float)span / 1000.0f);
     }
 }
 
-/* 10ms 到点：DMX 活动指示灯（LED2 = PA2） */
+/* 10ms 到点：DMX 活动指示灯（LED2 = PE3） */
 static void App_LedTick (uint32_t *t) {
-    if ((uint32_t)(LocalTime - *t) < APP_FAST_MS) return;
-    *t = LocalTime;
+    if ((uint32_t)(g_ms_tick - *t) < APP_FAST_MS) return;
+    *t = g_ms_tick;
     LED_loop();
+}
+
+/* 20ms 到点：8 路步进双状态灯（S_LED_1_1..S_LED_2_8，仅数码量 / 跳泉板） */
+static void App_MotorLedTick (uint32_t *t, uint8_t is_digital, uint8_t fail_safe) {
+    if ((uint32_t)(g_ms_tick - *t) < APP_MLED_MS) return;
+    *t = g_ms_tick;
+    MotorLed_Update(is_digital, fail_safe);
 }
 
 /* ==================== 每个类型一条独立的死循环 ====================
@@ -137,30 +203,32 @@ static void App_LedTick (uint32_t *t) {
 
 /* 1 = 开关量：16 路 GPIO，DMX 通道 >127 输出高 */
 static void App_RunSwitch (void) {
-    uint32_t t_io = LocalTime;
+    uint32_t t_io = g_ms_tick;
     while (1) {
         uint8_t fail;
         IWDG_ReloadCounter();
         ARTNET_LOOP();
+        App_ServicePendingReboot();
         fail = App_ServiceFailSafe();
-        if (!fail && (uint32_t)(LocalTime - t_io) >= APP_SLOW_MS) {
-            t_io = LocalTime;
+        if (!fail && (uint32_t)(g_ms_tick - t_io) >= APP_SLOW_MS) {
+            t_io = g_ms_tick;
             KaiGuanLoop();
         }
-        /* 开关量板上 PA1 / PA2 是输出，不运行会改写 PA2 的 LED_loop。 */
+        /* 开关量板上 PA1 / PA2 是输出，不运行会改写灯脚的 LED_loop。 */
     }
 }
 
 /* 2 = 模拟量：16 路 PWM，DMX 通道值直接当占空比 */
 static void App_RunAnalog (void) {
-    uint32_t t_io = LocalTime, t_led = LocalTime;
+    uint32_t t_io = g_ms_tick, t_led = g_ms_tick;
     while (1) {
         uint8_t fail;
         IWDG_ReloadCounter();
         ARTNET_LOOP();
+        App_ServicePendingReboot();
         fail = App_ServiceFailSafe();
-        if (!fail && (uint32_t)(LocalTime - t_io) >= APP_SLOW_MS) {
-            t_io = LocalTime;
+        if (!fail && (uint32_t)(g_ms_tick - t_io) >= APP_SLOW_MS) {
+            t_io = g_ms_tick;
             MoNiLoop();
         }
         App_LedTick(&t_led);
@@ -169,48 +237,53 @@ static void App_RunAnalog (void) {
 
 /* 3 = 数码量：8 路步进，7 项参数 + 归零 + 角度 */
 static void App_RunDigital (void) {
-    uint32_t t_plan = LocalTime, t_io = LocalTime, t_led = LocalTime;
+    uint32_t t_plan = g_ms_tick, t_io = g_ms_tick, t_led = g_ms_tick, t_mled = g_ms_tick;
     while (1) {
         uint8_t fail;
         IWDG_ReloadCounter();
         ARTNET_LOOP();
+        App_ServicePendingReboot();
         fail = App_ServiceFailSafe();
         if(!fail) {
             App_PlanTick(&t_plan);                   /* 全工程唯一速度规划入口 */
-            if ((uint32_t)(LocalTime - t_io) >= APP_SLOW_MS) {
-                t_io = LocalTime;
+            if ((uint32_t)(g_ms_tick - t_io) >= APP_SLOW_MS) {
+                t_io = g_ms_tick;
                 ShuMaLoop();                          /* 30ms 角度 / 归零状态机 */
             }
         }
+        App_MotorLedTick(&t_mled, 1u, fail);
         App_LedTick(&t_led);
     }
 }
 
 /* 4 = 跳泉：8 路步进，只要 N 脉冲数 / V 速度；零位针当开关 */
 static void App_RunJump (void) {
-    uint32_t t_plan = LocalTime, t_io = LocalTime, t_led = LocalTime;
+    uint32_t t_plan = g_ms_tick, t_io = g_ms_tick, t_led = g_ms_tick, t_mled = g_ms_tick;
     while (1) {
         uint8_t fail;
         IWDG_ReloadCounter();
         ARTNET_LOOP();
+        App_ServicePendingReboot();
         fail = App_ServiceFailSafe();
         if(!fail) {
             App_PlanTick(&t_plan);
-            if ((uint32_t)(LocalTime - t_io) >= APP_FAST_MS) {
-                t_io = LocalTime;
+            if ((uint32_t)(g_ms_tick - t_io) >= APP_FAST_MS) {
+                t_io = g_ms_tick;
                 TqLoop();
             }
         }
+        App_MotorLedTick(&t_mled, 0u, fail);
         App_LedTick(&t_led);
     }
 }
 
 /* 0 = 未定义：什么输出都不驱动，只保网络 / 配置，方便先配好类型再重启 */
 static void App_RunNetworkOnly (void) {
-    uint32_t t_led = LocalTime;
+    uint32_t t_led = g_ms_tick;
     while (1) {
         IWDG_ReloadCounter();
         ARTNET_LOOP();
+        App_ServicePendingReboot();
         App_ServiceFailSafe();
         App_LedTick(&t_led);
     }

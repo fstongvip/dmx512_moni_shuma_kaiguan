@@ -30,7 +30,7 @@ typedef struct {
     volatile bool    is_running;
 
     uint32_t accumulator;
-    uint32_t step_rate;
+    volatile uint32_t step_rate;
     uint8_t  pulse_state;
 
     float cur_speed;
@@ -43,7 +43,7 @@ typedef struct {
     float decel;            // 刹车减速度 (Hz/s)
     float inv_2_decel;      // 预计算倒数：1 / (2 * decel)
 
-    Motor_Mode_e mode;
+    volatile Motor_Mode_e mode;
 } Stepper_t;
 
 extern Stepper_t motors[MOTOR_NUM];
