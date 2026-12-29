@@ -1,13 +1,13 @@
 # 通用固件 · DMX512 四合一控制板
 
-[![平台](https://img.shields.io/badge/MCU-CH32V30x-blue)](https://www.wch.cn)
+[![平台](https://img.shields.io/badge/MCU-CH32V307VCT6-blue)](https://www.wch.cn)
 [![工具链](https://img.shields.io/badge/Toolchain-MounRiver%20%2F%20RISC--V%20GCC12-green)]()
-[![协议](https://img.shields.io/badge/Protocol-Art--Net%20%2B%20UDP-orange)]()
+[![协议](https://img.shields.io/badge/Protocol-Art--Net%20%2B%20UDP%20%2B%20Web-orange)]()
 
 > **一份 bin 烧四块板**：开关量 / 模拟量 / 数码量 / 跳泉
-> 单芯片 CH32V30x（RISC-V，WCH）· Art-Net 灯光控制 + UDP 调试 + 步进/PWM/GPIO 多模式输出
+> 单芯片 CH32V307VCT6（RISC-V，192 KB Flash + 128 KB RAM）· Art-Net 灯光控制 + 内置 Web 上位机 + UDP 调试 + 步进/PWM/GPIO 多模式输出
 
-把原来四份独立固件合并成**同一个工程、同一个 bin**。设备上电后跑哪种模式，由 Flash 配置页里的 `shebeileixing`（设备类型字节）决定，现场可用上位机或一条 UDP 命令切换，无需重新烧录。
+把原来四份独立固件合并成**同一个工程、同一个 bin**。设备上电后跑哪种模式，由 Flash 配置页里的 `shebeileixing`（设备类型字节）决定，现场可用内置 Web 控制台、上位机或一条 UDP 命令切换，无需重新烧录。
 
 ---
 
@@ -41,15 +41,16 @@
 
 各模式每拍执行内容：
 
-| 死循环 | 每拍 | 5 ms | 10 ms | 30 ms |
-|---|---|---|---|---|
-| `App_RunSwitch` | 喂狗、网络 | — | — | `KaiGuanLoop()`（不点 LED，PA1/PA2 是输出） |
-| `App_RunAnalog` | 喂狗、网络 | — | `LED_loop()` | `MoNiLoop()` |
-| `App_RunDigital` | 喂狗、网络 | `Stepper_Plan_Update`×8 | `LED_loop()` | `ShuMaLoop()` |
-| `App_RunJump` | 喂狗、网络 | `Stepper_Plan_Update`×8 | `TqLoop()`+`LED_loop()` | — |
-| `App_RunNetworkOnly` | 喂狗、网络 | — | `LED_loop()` | — |
+| 死循环 | 每拍 | 5 ms | 10 ms | 20 ms | 30 ms |
+|---|---|---|---|---|---|
+| `App_RunSwitch` | 喂狗、网络 | — | — | — | `KaiGuanLoop()`（不点 LED，PA1/PA2 是输出） |
+| `App_RunAnalog` | 喂狗、网络 | — | `LED_loop()` | — | `MoNiLoop()` |
+| `App_RunDigital` | 喂狗、网络 | `Stepper_Plan_Update`×8 | `LED_loop()` | `MotorLed_Update()` | `ShuMaLoop()` |
+| `App_RunJump` | 喂狗、网络 | `Stepper_Plan_Update`×8 | `TqLoop()`+`LED_loop()` | `MotorLed_Update()` | — |
+| `App_RunNetworkOnly` | 喂狗、网络 | — | `LED_loop()` | — | — |
 
-> 速度规划的 `dt` 用真实经过时间（`LocalTime` 差值）按 span 累加推进，长期不漂移。
+> 速度规划的 `dt` 用真实经过时间（`g_ms_tick` 1 ms 时基差值）按 span 累加推进，长期不漂移。
+> **数码量归零与 DMX 解耦**：`App_RunDigital` 中 `App_PlanTick()` 和 `ShuMaLoop()` 始终运行，断线/无 DMX 不会阻塞或打断上电归零；归零期间忽略 DMX 通道，归零完成后仅在有有效控制信号（`App_HasControlActivity() && !App_IsFailSafeActive()`）时跟随 DMX。
 > 四种模式的引脚/定时器**互相冲突**，启动时只初始化一套，改类型**必须重启**，不能运行时热切。
 
 ---
@@ -72,30 +73,57 @@
 
 ### 2.3 数码量 / 跳泉（8 路步进，PUL+DIR）
 
-步进脉冲由 **TIM2 中断**驱动，基准 `TICK_FREQ = 50 kHz`。每路一个 PUL（脉冲）+ 一个 DIR（方向）：
+步进脉冲由 **TIM2 中断**驱动，基准 `TICK_FREQ = 50 kHz`。以下映射严格对应原理图 `xqpq_64et_1`（喷泉数码量控制板单芯片 2.0，CH32V307VCT6），已消除旧版 `PB9` 与 `DMX_EN` 的冲突：
 
-| 路号 | PUL | DIR |
+| 路号 | PUL（P1..P8） | DIR（D1..D8） | 零位/触发输入 |
+|:--:|---|---|---|
+| M1 (0) | PC11 | PC10 | PE15 |
+| M2 (1) | PD0 | PC12 | PE14 |
+| M3 (2) | PD2 | PD1 | PE13 |
+| M4 (3) | PD4 | PD3 | PE12 |
+| M5 (4) | PD6 | PD5 | PE11 |
+| M6 (5) | PB3 | PD7 | PE10 |
+| M7 (6) | PB5 | PB4 | PE9 |
+| M8 (7) | PB7 | PB6 | PE8 |
+
+> ⚠️ CH32V307 **无 JTAG**，仅使用 `PA13/PA14` SWD 调试口，切勿调用 `GPIO_Remap_SWJ_Disable`。
+
+### 2.4 8 路步进双状态灯（`S_LED_1_1..S_LED_2_8`，仅数码量 / 跳泉）
+
+每路步进配两颗低有效指示灯（阳极接 `+3.3 V`，阴极经 4.7 kΩ 接 MCU，左灯靠 `DIRx`，右灯靠 `PULx`）：
+
+| 路号 | 左灯 `S_LED_1_x`（DIR 侧） | 右灯 `S_LED_2_x`（PUL 侧） |
 |:--:|---|---|
-| 0 | PA8 | PB0 |
-| 1 | PA0 | PB1 |
-| 2 | PA6 | PB2 |
-| 3 | PB6 | PB3 |
-| 4 | PA1 | PB4 |
-| 5 | PD12 | PB5 |
-| 6 | PD13 | PB8 |
-| 7 | PB7 | PB9 |
+| M1 | PB12 | PB13 |
+| M2 | PB14 | PB15 |
+| M3 | PD8 | PD9 |
+| M4 | PD10 | PD11 |
+| M5 | PD12 | PD13 |
+| M6 | PD14 | PD15 |
+| M7 | PA8 | PA11 |
+| M8 | PA12 | PA15 |
 
-**零位传感器输入**（数码量回零用）：PE15 / PE14 / PE13 / PE12 / PE11 / PE10 / PE9 / PE8（对应路 0–7）。
+显示优先级（高 → 低，`User/motor_led.c`，20 ms 刷新）：
 
-### 2.4 公共外设
+1. **开机流水自检**：上电 400 ms 内 M1..M8 依次双灯点亮 50 ms。
+2. **归零真实超时（30 s）**：左右交替 **5 Hz 急闪**（数码量）。
+3. **归零进行中**：双灯同步 **2 Hz 闪烁**（即使无 DMX 也会优先显示）。
+4. **DMX/Art-Net 断线保护**：双灯每 1 s 同步闪 80 ms 心跳。
+5. **手动停止锁**：左灯每 1.6 s 双闪，右灯灭（数码量）。
+6. **正常运行中**：左灯指示方向（正灭/反亮），右灯随速度变频闪烁（低速 250 ms → 高速 50 ms 半周期）。
+7. **空闲静止**：右灯灭，左灯实时反映 `PE15..PE8` 零位/触发输入电平（低有效）。
+
+### 2.5 公共外设
 
 | 功能 | 资源 |
 |---|---|
-| DMX512 接收 | **UART4**（全重映射），Break/LBD 中断检测帧头 |
+| DMX512 收发 | **UART4**（全重映射，`PE0=RX / PE1=TX`），`PB9 = DMX_EN`（模式选择前默认拉低接收），Break/LBD 中断检测帧头 |
 | 运行/报警灯 | LED1 = **PE2**，LED2 = **PE3** |
+| 网口指示灯 | `ETH_ACT` = **PE4**，`ETH_LNK` = **PE5** |
 | 以太网 | WCH 内置 MAC + PHY（`NetLib/eth_driver_*.c`，支持 10M/MII/RMII/RGMII） |
+| 调试口 | SWD：`PA13=SWDIO / PA14=SWCLK` |
 | 看门狗 | **IWDG**，LSI≈40 kHz，64 分频 = 625 Hz，重装 625 → 约 **1 s** 超时 |
-| 调试串口 | USART printf，**115200** |
+| 调试串口 | USART1 printf，`PA9/PA10`，**115200** |
 
 ---
 
@@ -127,13 +155,15 @@
 │   ├── main.c            公共骨架（时钟/看门狗/串口 → 各模块 Init → App_Run）
 │   ├── app_mode.c/.h     类型分发层：只初始化一套模块，进对应死循环，参数块按类型分派
 │   ├── ART_NET.c/.h      Art-Net 协议、153B 配置页、Flash 读写与回读校验
-│   ├── DMX512.c/.h       UART4 DMX512 接收
+│   ├── DMX512.c/.h       UART4 DMX512 收发（无锁三缓冲 RX + 双缓冲 TX + DMX_Poll()）
+│   ├── web_server.c/.h   内置离线 Web 上位机（TCP 80，s_index_html[] + /api/* JSON 接口）
 │   ├── udp_debug.c/.h    UDP 8080 二进制命令（状态/参数/配置/改类型/重启/出厂）
 │   ├── kaiguanliang.c    开关量（16 路 GPIO）
 │   ├── moniliang.c       模拟量（16 路 PWM）
 │   ├── shumaliang.c      数码量（8 路步进 + 7 参数 + 归零）
 │   ├── tiaoquan.c        跳泉（8 路步进 + N/V，符号统一 Tq* 前缀）
 │   ├── stepper.c/.h      步进底层（TIM2 50kHz 脉冲/方向/加减速规划）
+│   ├── motor_led.c/.h    8 路步进双状态灯（S_LED_1_1..S_LED_2_8，仅数码量/跳泉）
 │   ├── LED.c/.h          运行/报警灯
 │   ├── net_config.h      WCH 以太网协议栈配置
 │   └── ch32v30x_conf.h / system_ch32v30x.c / ch32v30x_it.c
@@ -141,8 +171,10 @@
 ├── Peripheral/         CH32V30x 标准外设库
 ├── NetLib/             WCH 以太网协议栈（libwchnet.a）+ PHY 驱动
 ├── Startup/            启动汇编（startup_ch32v30x_D8.S）
-├── Ld/Link.ld          链接脚本
-└── Debug/              串口 printf 调试
+├── Ld/Link.ld          链接脚本（192 KB Flash + 128 KB RAM）
+├── Debug/              串口 printf 调试
+├── preview-server.mjs  零依赖 Node 本地仿真预览服务（直读 User/web_server.c）
+└── package.json        本地预览启动入口（npm run dev，无外部依赖，不影响固件编译）
 ```
 
 ---
@@ -153,8 +185,8 @@
 - **工具链**：RISC-V GCC12，优化等级 `-Os`
 - **链接**：`Ld/Link.ld` + `NetLib/libwchnet.a`
 - **增量编译**：`.cproject` 的 sourcePath 指向工程根，`User/` 下新增 `.c` 会被自动编译，无需手动加文件
-- **当前体积**：text **65,556 B** / data **676 B** / bss **50,596 B**（FLASH ≈ 33%，RAM ≈ 50 KB / 128 KB）
-- **编译结果**：43 个目标文件 **0 error**；`-Wall` 仅剩 `ART_NET.c:312` 一处 `==` 与 `|` 混用的括号建议（按优先级实际等价于「三种模式任一」，逻辑无误）
+- **历史参考体积**（合并初版）：text **65,556 B** / data **676 B** / bss **50,596 B**（FLASH ≈ 33%，RAM ≈ 50 KB / 128 KB）；新增 `web_server.c`、`motor_led.c` 及 DMX 三缓冲后，请以 MounRiver Studio 最新编译输出为准
+- **编译检查**：15 个 `User/*.c` 已通过主机 `gcc -fsyntax-only -std=gnu11 -Wall -Wextra`（0 error / 0 warning）
 
 烧录：MounRiver 直接下载，或用根目录已编译好的 `通用固件.hex`。
 
@@ -189,7 +221,7 @@
 | `'c'` | 读设备配置 → `'C' + device_cfg_t(153)` |
 | `'C' + device_cfg_t(153)` | 写设备配置 → `'K' + status` |
 | `'T' <type 1..4>` | 只改设备类型，自动保存并重启 → `'K' + DEV_ST_NEED_REBOOT` |
-| `'R'` | 恢复出厂 → `'K' + status` |
+| `'R'` | 恢复出厂并安排重启 → `'K' + status` |
 | `'b'` | 重启 → `'K' + status` |
 
 **写配置应答 `'K'` 的 status 值**：
@@ -225,6 +257,29 @@
 | 16 | zero_offset | 零点偏移(步，有符号) | 0 |
 | 20 | pre_zero_offset | 归零前偏移(步) | 0 |
 | 24 | auto_zero | 上电自动归零 1/0 | 0 |
+
+### 6.5 内置 Web 上位机（TCP 80）与本地仿真预览
+
+固件内置完整离线控制台页面（`User/web_server.c` 中的 `s_index_html[]`，无外部 CDN），浏览器直接访问 `http://<设备IP>/` 即可控制和配置：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/`、`/index.html` | 返回内置离线控制台页面 |
+| `GET` | `/api/status` | 实时状态（设备信息、DMX 通道、8 路电机位置/速度/归零/运行状态） |
+| `GET`/`POST` | `/api/cfg` | 读写网络配置、DMX 起始地址与工作模式 |
+| `GET`/`POST` | `/api/params` | 读写 8 路运动参数（支持 `action=save` / `action=reinit`） |
+| `POST` | `/api/type` | 切换设备类型（1~4），保存成功后自动安排重启 |
+| `POST` | `/api/cmd` | 实时控制（`cmd=d` 单通道 / `all` 全部 / `m` 电机 / `z` 归零） |
+| `POST` | `/api/reboot` | 安排设备重启 |
+| `POST` | `/api/factory` | 恢复出厂设置并安排重启 |
+
+无硬件时可在本地直接运行零依赖预览服务器（直读 `User/web_server.c` 页面，使用内存仿真 `/api/*` 数据）：
+
+```bash
+npm run dev   # 监听 http://0.0.0.0:3000
+```
+
+> `package.json` 和 `preview-server.mjs` 仅用于浏览器预览内置页面，不依赖任何第三方 npm 包，MounRiver Studio 编译固件时会忽略它们。
 
 ---
 
@@ -307,6 +362,18 @@
 
 原代码只调 `IWDG_ReloadCounter()` 却从未 `IWDG_Enable()`，看门狗实际是关闭的——HardFault/死循环都不会自恢复。本版 `IWDG_Init_1s()` 在 `main()` 最早期就 `IWDG_Enable()`，约 1 s 超时。
 
+### 9.3 近期稳定性、性能与协议修复
+
+| 模块 | 问题与修复 |
+|---|---|
+| `User/stepper.c` | 按 `xqpq_64et_1` 原理图重排 M1..M8 `PUL/DIR` 引脚，消除旧版 `PB9` 与 `DMX_EN` 冲突 |
+| `User/ART_NET.c` | 用 `NVIC_GetStatusIRQ()`（读 `NVIC->ISR`）替换只写寄存器 `NVIC->IENR`；配置回写改用独立静态缓冲 `s_cfg_tx_buf`；Art-Net 短包清零尾部通道 `dmx_data[dmx_len..511]`；区分正常 2 s Flash 冷却与紧急写盘（250 ms 下限，`ARTNET_SaveConfigExUrgent()`） |
+| `User/DMX512.c` | 升级为无锁三缓冲 RX（`DMX_Poll()` 移出 ISR 执行 `memcpy`）+ 双缓冲 TX；修正 DMX512-A Break/MAB 时序；模式选择前 `PB9` 默认拉低 |
+| `User/shumaliang.c` / `tiaoquan.c` | 区分断线导致的 `zero_invalid` 与真实 30 s 归零超时 `zero_timed_out`；逐轴字段比较，避免未改动轴误停机重归零；写盘冷却期内保留保存请求到期自动补写；数码量上电归零与 DMX 信号完全解耦 |
+| `User/udp_debug.c` | `DevCfg_Apply()` 比对时忽略 `magic`/`rsv[3]`/`check`；`'T'`/`DevCfg_Apply()` 重启路径改用 `App_SaveParamsUrgent()`；`'R'` 恢复出厂后安排重启；`'s'` 上报 `zero_ok` 排除 `zero_invalid` |
+| `User/web_server.c` | 加固 `Content-Length` 与 `Origin`/`Host` 校验；`/api/status` 中 `zero_ok` 排除 `zero_invalid` |
+| `User/moniliang.c` / `ch32v30x_it.c` | 模拟量 PWM 使能 `OC1..4` 与 `ARR` 预装载；`EXTI9_5_IRQHandler()` 增加 `EXTI_Line7` 标志位判断 |
+
 ---
 
 ## 10. 失联排查与恢复
@@ -314,7 +381,7 @@
 现场把设备改成某类型后失联，按此顺序排查（**先别急着重烧**）：
 
 1. **上位机点「广播找设备」**：如果只是配置页没读出来，设备会带着出厂默认配置在线，IP **192.168.1.10**，广播能直接找回来，类型也在。本版上位机在「写入类型/点重启」后会**自动再广播一次**。
-2. **ping**：`ping 192.168.1.10` 和原 IP；看网口灯（PB12 链路、PB13 数据）。灯不亮 = 链路层没了，查线/PHY。
+2. **ping**：`ping 192.168.1.10` 和原 IP；看网口灯（`PE5` `ETH_LNK` 链路、`PE4` `ETH_ACT` 数据）。灯不亮 = 链路层没了，查线/PHY。
 3. **串口 115200 看开机前几行**，可直接区分三种情况：
    - `App: device type = N` 且有 MAC 打印 → 固件正常跑在该类型，问题在上位机侧或 IP；
    - 反复 `Writing default config...` → 第 9 节第 1 条那个重启循环（本版已改成不死循环）；
@@ -325,12 +392,13 @@
 
 ## 11. 验证状态与注意事项
 
-- ✅ 编译：RISC-V GCC12 `-Os`，43 个目标 **0 error**，链接通过，体积见第 5 节。
-- ✅ 四处「静默失联」隐患 + 非对齐 HardFault + 看门狗未使能，均已在代码层修复。
-- ⚠️ **四种模式的实际动作尚未全部上板验证**。首次上板建议先试**开关量/模拟量**（不会乱动机械），再测数码量/跳泉的电机动作。
+- ✅ 固件语法检查：全部 15 个 `User/*.c` 文件通过主机 `gcc -fsyntax-only -std=gnu11 -Wall -Wextra` 检查（15/15 通过，0 error / 0 warning）。
+- ✅ 本地 Web 预览：`preview-server.mjs` 已在端口 3000 启动验证，页面与 `/api/status`、`/api/cfg`、`/api/params`、`/api/cmd` 均返回 `200`。
+- ✅ 四处「静默失联」隐患、非对齐 HardFault、看门狗未使能以及第 9.3 节稳定性/协议问题，均已在代码层修复。
+- ⚠️ **请在 MounRiver Studio 中使用 RISC-V GCC 重新编译烧录实机**，重点验证：数码量不上 DMX 线上电独立归零、归零完成后插拔 DMX 线、双灯状态指示以及 `S_LED` / `PUL` / `DIR` 实板接线。
 - ⚠️ 切类型后务必重设该模式下的参数（参数块四类型共用，不自动重置）。
-- ⚠️ `ART_NET.c` 部分历史注释为 GBK 编码，跨平台查看时若乱码请以 GBK/GB2312 打开，不影响编译。
+- ⚠️ `ART_NET.c`、`DMX512.c` 等部分历史注释为 GBK 编码，跨平台查看时若乱码请以 GBK/GB2312 打开，不影响编译。
 
 ---
 
-> 更详细的设计演进、逐条验证记录见 [`README-通用固件.md`](./README-通用固件.md)。
+> 早期四合一合并设计演进与历史验证记录见 [`README-通用固件.md`](./README-通用固件.md)。
