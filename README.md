@@ -101,6 +101,8 @@
 
 ## 3. 系统架构与启动流程
 
+![系统架构](./docs/architecture.svg)
+
 ```
 上电
  └─ NVIC_PriorityGroupConfig / SystemCoreClockUpdate
@@ -227,6 +229,8 @@
 ---
 
 ## 7. 配置存储与 Flash 布局
+
+![Flash 配置存储布局](./docs/flash-layout.svg)
 
 配置分两部分，都固化在 **同一 Flash 页**（起始 `0x08077F00`，页 256 字节）：
 

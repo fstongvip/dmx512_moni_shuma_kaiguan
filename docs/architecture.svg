@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="900" font-family="Microsoft YaHei UI, Segoe UI, sans-serif">
+  <rect width="1240" height="900" fill="#ffffff"/>
+  <text x="40" y="58" font-size="34" font-weight="bold" fill="#0f172a">CH32V30x 通用固件 · 系统架构</text>
+  <text x="40" y="94" font-size="18" fill="#64748b">一份 bin 烧四块板 · 设备类型由 Flash 配置决定</text>
+
+  <!-- 主控 -->
+  <rect x="40" y="130" width="1160" height="70" rx="10" fill="#2563eb"/>
+  <text x="70" y="173" font-size="24" font-weight="bold" fill="#ffffff">CH32V30x 主控（RISC-V @144MHz · 128KB RAM · 512KB Flash）</text>
+
+  <!-- 初始化序列 -->
+  <text x="40" y="252" font-size="22" font-weight="bold" fill="#0f172a">上电初始化序列（main.c）</text>
+  <g font-size="15" fill="#1e293b">
+    <rect x="40" y="272" width="350" height="36" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.5"/><text x="56" y="295">NVIC / SystemCoreClockUpdate</text>
+    <rect x="40" y="316" width="350" height="36" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.5"/><text x="56" y="339">IWDG_Init_1s()  看门狗 ~1s</text>
+    <rect x="40" y="360" width="350" height="36" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.5"/><text x="56" y="383">Delay_Init / USART_Printf(115200)</text>
+    <rect x="40" y="404" width="350" height="36" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.5"/><text x="56" y="427">ARTNET_Init()  读Flash+起网络</text>
+    <rect x="40" y="448" width="350" height="36" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.5"/><text x="56" y="471">DMX_Init()  UART4</text>
+    <rect x="40" y="492" width="350" height="36" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.5"/><text x="56" y="515">LED_init()  PE2/PE3</text>
+    <rect x="40" y="536" width="350" height="36" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.5"/><text x="56" y="559">UDP_Debug_Init()  8080</text>
+    <rect x="40" y="580" width="350" height="36" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.5"/><text x="56" y="603">App_Init()  按类型初始化一套</text>
+  </g>
+
+  <!-- 类型分发 -->
+  <text x="470" y="252" font-size="22" font-weight="bold" fill="#0f172a">App_Run() 类型分发（仅判断一次）</text>
+  <rect x="470" y="272" width="360" height="64" rx="8" fill="#10b981"/>
+  <text x="492" y="308" font-size="18" font-weight="bold" fill="#ffffff">读 shebeileixing（第40字节）</text>
+  <text x="492" y="330" font-size="15" fill="#d1fae5">→ 进入各自独立 while(1)</text>
+
+  <!-- 四种模式 -->
+  <rect x="470" y="360" width="360" height="92" rx="8" fill="#fef3c7" stroke="#b47800" stroke-width="1.5"/>
+  <text x="488" y="396" font-size="20" font-weight="bold" fill="#b47800">1 开关量</text>
+  <text x="488" y="430" font-size="15" fill="#334155">16路GPIO · DMX&gt;127 高电平</text>
+
+  <rect x="850" y="360" width="350" height="92" rx="8" fill="#ede9fe" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="868" y="396" font-size="20" font-weight="bold" fill="#7c3aed">2 模拟量</text>
+  <text x="868" y="430" font-size="15" fill="#334155">16路PWM · 8bit 占空比</text>
+
+  <rect x="470" y="472" width="360" height="92" rx="8" fill="#dbeafe" stroke="#1d4ed8" stroke-width="1.5"/>
+  <text x="488" y="508" font-size="20" font-weight="bold" fill="#1d4ed8">3 数码量（默认）</text>
+  <text x="488" y="542" font-size="15" fill="#334155">8路步进 · 7参数+归零</text>
+
+  <rect x="850" y="472" width="350" height="92" rx="8" fill="#fce7f3" stroke="#be1878" stroke-width="1.5"/>
+  <text x="868" y="508" font-size="20" font-weight="bold" fill="#be1878">4 跳泉</text>
+  <text x="868" y="542" font-size="15" fill="#334155">8路步进 · N脉冲/V速度</text>
+
+  <!-- 网络协议 -->
+  <text x="890" y="640" font-size="22" font-weight="bold" fill="#0f172a">网络与协议</text>
+  <g font-size="15">
+    <rect x="890" y="656" width="310" height="40" rx="6" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.5"/><text x="906" y="681" fill="#1d4ed8" font-weight="bold">UDP 6454 · Art-Net 灯光</text>
+    <rect x="890" y="704" width="310" height="40" rx="6" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.5"/><text x="906" y="729" fill="#1d4ed8" font-weight="bold">UDP 50000 · 配置</text>
+    <rect x="890" y="752" width="310" height="40" rx="6" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.5"/><text x="906" y="777" fill="#1d4ed8" font-weight="bold">UDP 8080 · 调试</text>
+    <rect x="890" y="800" width="310" height="40" rx="6" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.5"/><text x="906" y="825" fill="#1d4ed8" font-weight="bold">TCP 80 · Web</text>
+  </g>
+
+  <!-- 底部 Flash 条 -->
+  <rect x="40" y="700" width="800" height="80" rx="10" fill="#0f172a"/>
+  <text x="60" y="732" font-size="20" font-weight="bold" fill="#ffffff">Flash 配置页 0x08077F00</text>
+  <text x="60" y="762" font-size="16" fill="#94a3b8">93B 配置页（第40字节=设备类型） + 112B 参数块 = 153B 整机配置</text>
+
+  <text x="40" y="820" font-size="16" fill="#64748b">引脚/定时器四种模式互斥，启动只初始化一套，改类型须重启</text>
+</svg>
