@@ -1,0 +1,18 @@
+# 编译中间产物（MounRiver Studio / Eclipse 构建输出）
+/obj/
+
+# 调试与临时文件
+*.o
+*.d
+*.elf
+*.lst
+*.map
+*.su
+*.bak
+*.log
+
+# 系统与编辑器临时文件
+Thumbs.db
+.DS_Store
+*~
+.vscode/
