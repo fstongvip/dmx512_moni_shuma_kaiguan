@@ -1011,31 +1011,6 @@ static void Handle_ApiCmd(const char *body)
 }
 
 /* ================= HTTP 请求解析与路由 ================= */
-static int find_content_length(const char *hdr, u32 hdr_len)
-{
-    u32 i;
-    const char *key = "content-length:";
-    u32 klen = 15u;
-    for(i = 0; i + klen < hdr_len; i++)
-    {
-        u32 j, match = 1u;
-        for(j = 0; j < klen; j++)
-        {
-            unsigned char a = (unsigned char)hdr[i + j];
-            if(a >= 'A' && a <= 'Z') a = (unsigned char)(a + 32u);
-            if(a != (unsigned char)key[j]) { match = 0u; break; }
-        }
-        if(match)
-        {
-            const char *p = hdr + i + klen;
-            while(*p == ' ' || *p == '\t') p++;
-            if(*p < '0' || *p > '9') return -1;
-            return (int)strtol(p, NULL, 10);
-        }
-    }
-    return 0;
-}
-
 static const char *find_header_val(const char *hdr, u32 hdr_len, const char *name)
 {
     u32 i, klen = (u32)strlen(name);
@@ -1061,6 +1036,21 @@ static const char *find_header_val(const char *hdr, u32 hdr_len, const char *nam
     return NULL;
 }
 
+static int find_content_length(const char *hdr, u32 hdr_len)
+{
+    const char *p = find_header_val(hdr, hdr_len, "content-length:");
+    char *endp = NULL;
+    long val;
+    if(p == NULL) return 0;
+    if(*p < '0' || *p > '9') return -1;
+    errno = 0;
+    val = strtol(p, &endp, 10);
+    if(endp == p || errno == ERANGE || val < 0 || val > (long)INT_MAX) return -1;
+    while(*endp == ' ' || *endp == '\t') endp++;
+    if(*endp != '\r' && *endp != '\n' && *endp != '\0') return -1;
+    return (int)val;
+}
+
 /* 浏览器跨站 POST 必带 Origin；若存在则必须与 Host 一致，防止局域网内其他网页伪造控制/恢复出厂请求 */
 static u8 check_origin_ok(const char *hdr, u32 hdr_len)
 {
@@ -1073,17 +1063,19 @@ static u8 check_origin_ok(const char *hdr, u32 hdr_len)
     if(strncmp(orig, "http://", 7) == 0) orig += 7;
     else if(strncmp(orig, "https://", 8) == 0) orig += 8;
     else return 0u;
-    while(*orig != '\0' && *orig != '\r' && *orig != '\n' && *orig != '/' && n + 1u < sizeof(ohost))
+    while(*orig != '\0' && *orig != '\r' && *orig != '\n' && *orig != '/')
     {
         char c = *orig++;
+        if(n + 1u >= sizeof(ohost)) return 0u; /* 超长拒绝，防止截断后误匹配 */
         if(c >= 'A' && c <= 'Z') c = (char)(c + 32);
         ohost[n++] = c;
     }
     ohost[n] = '\0';
     n = 0u;
-    while(*host != '\0' && *host != '\r' && *host != '\n' && *host != ' ' && n + 1u < sizeof(hval))
+    while(*host != '\0' && *host != '\r' && *host != '\n' && *host != ' ')
     {
         char c = *host++;
+        if(n + 1u >= sizeof(hval)) return 0u;
         if(c >= 'A' && c <= 'Z') c = (char)(c + 32);
         hval[n++] = c;
     }

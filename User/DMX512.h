@@ -21,6 +21,7 @@ typedef struct DMX_TX_DATA {
 }dmx_tx_data,*pdmx_tx_data;
 void DMX_Init(void);
 void DMX_Timer_TX_Init(void);
+void DMX_Poll(void);
 
 
 #ifdef __cplusplus

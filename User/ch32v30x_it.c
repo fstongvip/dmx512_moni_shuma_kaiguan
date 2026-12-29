@@ -57,8 +57,11 @@ void HardFault_Handler(void)
  */
 void EXTI9_5_IRQHandler(void)
 {
-    ETH_PHYLink( );
-    EXTI_ClearITPendingBit(EXTI_Line7);     /* Clear Flag */
+    if (EXTI_GetITStatus(EXTI_Line7) != RESET)
+    {
+        ETH_PHYLink();
+        EXTI_ClearITPendingBit(EXTI_Line7);     /* Clear Flag */
+    }
 }
 
 /*********************************************************************

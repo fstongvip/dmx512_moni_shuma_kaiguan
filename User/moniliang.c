@@ -26,6 +26,12 @@ static void moniliang_TIM_PWM_Init(TIM_TypeDef *tim)
     TIM_OC3Init(tim, &TIM_OCInitStructure);
     TIM_OC4Init(tim, &TIM_OCInitStructure);
 
+    TIM_OC1PreloadConfig(tim, TIM_OCPreload_Enable);
+    TIM_OC2PreloadConfig(tim, TIM_OCPreload_Enable);
+    TIM_OC3PreloadConfig(tim, TIM_OCPreload_Enable);
+    TIM_OC4PreloadConfig(tim, TIM_OCPreload_Enable);
+    TIM_ARRPreloadConfig(tim, ENABLE);
+
     TIM_CtrlPWMOutputs(tim, ENABLE);
     TIM_Cmd(tim, ENABLE);
 }

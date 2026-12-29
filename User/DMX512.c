@@ -3,12 +3,17 @@
 #include "ART_NET.h"
 #include <string.h>
 #include "DMX512.h"
-u8 dmx_rx_dat[514];
-u8 dmx_tx_dat[513];
-pdmx_rx_data D_R_data =(pdmx_rx_data)dmx_rx_dat;
-pdmx_tx_data D_T_data =(pdmx_tx_data)dmx_tx_dat;
-static volatile u8 zhuangtai=0;
-static volatile u16 timer =0;
+/* 双缓冲消除 TIM6 / DMA2_Channel3 中断内的 512B memcpy，显著降低 TIM2 步进脉冲抖动 */
+static u8 dmx_rx_buf[2][514];
+static u8 dmx_tx_buf[2][513];
+static volatile u8 s_rx_write_idx = 0u;
+static volatile u8 s_rx_ready_idx = 0u;
+static volatile u8 s_rx_dirty     = 0u;
+static volatile u8 s_tx_active_idx = 0u;
+static volatile u8 s_tx_ready_idx  = 0u;
+static volatile u8 s_tx_need_prep  = 1u;
+static volatile u8 zhuangtai = 0;
+static volatile u16 timer = 0;
 extern uint8_t dmx_data[512];
 extern u32 Dmx_update_time;
 extern uint32_t volatile LocalTime;
@@ -35,13 +40,37 @@ void DMX_SendMAB(void)
 
 void DMX_SendData(void)
 {
+    u8 idx = s_tx_ready_idx;
     DMX_SetPE0Mode(0x0Bu);       /* GPIO_Mode_AF_PP | GPIO_Speed_50MHz */
     DMA_Cmd(DMA2_Channel5, DISABLE);
     DMA_ClearFlag(DMA2_FLAG_TC5);
-    D_T_data->HEAD = 0;
-    memcpy(D_T_data->DMX, dmx_data, 512);
+    s_tx_active_idx = idx;
+    DMA2_Channel5->MADDR = (u32)(dmx_tx_buf[idx]);
     DMA_SetCurrDataCounter(DMA2_Channel5, 513);
     DMA_Cmd(DMA2_Channel5, ENABLE);
+    s_tx_need_prep = 1u;         /* 通知主循环准备下一帧发送缓冲 */
+}
+
+/* 主循环中搬运 DMX 帧（RX 双缓冲提交 / TX 下一帧预装），零中断阻塞 */
+void DMX_Poll(void)
+{
+    if (s_rx_dirty) {
+        u8 idx;
+        uint32_t dma_en = NVIC_GetStatusIRQ(DMA2_Channel3_IRQn);
+        if (dma_en) NVIC_DisableIRQ(DMA2_Channel3_IRQn);
+        idx = s_rx_ready_idx;
+        s_rx_dirty = 0u;
+        if (dma_en) NVIC_EnableIRQ(DMA2_Channel3_IRQn);
+        memcpy(dmx_data, dmx_rx_buf[idx] + 2, 512);
+    }
+
+    if (s_tx_need_prep) {
+        u8 next = (u8)(s_tx_active_idx ^ 1u);
+        dmx_tx_buf[next][0] = 0u;
+        memcpy(&dmx_tx_buf[next][1], dmx_data, 512);
+        s_tx_ready_idx = next;
+        s_tx_need_prep = 0u;
+    }
 }
 
 void TIM6_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
@@ -53,12 +82,12 @@ void TIM6_IRQHandler(void)
     switch (zhuangtai) {
     case DMX_TX_SEND_BREAK:
         DMX_SendBreak();
-        timer = 88 - 1;
+        timer = 100 - 1;         /* 100us，留足余量满足 DMX512-A >= 88us 要求 */
         zhuangtai = DMX_TX_SEND_MAB;
         break;
     case DMX_TX_SEND_MAB:
         DMX_SendMAB();
-        timer = 8 - 1;
+        timer = 12 - 1;          /* 12us，留足余量满足 DMX512-A >= 8us 要求 */
         zhuangtai = DMX_TX_SEND_DATA;
         break;
     case DMX_TX_SEND_DATA:
@@ -82,11 +111,18 @@ void DMA2_Channel3_IRQHandler(void)
 {
     if (DMA_GetITStatus(DMA2_IT_TC3) == RESET) return;
     DMA_ClearITPendingBit(DMA2_IT_TC3);
-    DMA_Cmd(DMA2_Channel3, DISABLE);
-    DMA_SetCurrDataCounter(DMA2_Channel3, 514);
-    memcpy(dmx_data, D_R_data->DMX, 512);
-    Dmx_update_time = LocalTime;
-    DMA_Cmd(DMA2_Channel3, ENABLE);
+    {
+        u8 done = s_rx_write_idx;
+        u8 next = (u8)(done ^ 1u);
+        s_rx_write_idx = next;
+        DMA_Cmd(DMA2_Channel3, DISABLE);
+        DMA2_Channel3->MADDR = (u32)(dmx_rx_buf[next]);
+        DMA_SetCurrDataCounter(DMA2_Channel3, 514);
+        DMA_Cmd(DMA2_Channel3, ENABLE);
+        s_rx_ready_idx = done;
+        s_rx_dirty = 1u;
+        Dmx_update_time = LocalTime;
+    }
 }
 
 void UART4_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
@@ -94,10 +130,11 @@ void UART4_IRQHandler(void)
 {
     if (USART_GetITStatus(UART4, USART_IT_LBD) != RESET) {
         USART_ClearITPendingBit(UART4, USART_IT_LBD);
-        /* 收到 Break 时重置 DMA 计数，防止短帧 DMX 后下一帧永久错位；
+        /* 收到 Break 时重置当前 DMA 缓冲计数，防止短帧 DMX 后下一帧永久错位；
            不读 UART4->DATAR，保持现有 HEAD[2]+DMX[512] 的字节对齐约定。 */
         DMA_Cmd(DMA2_Channel3, DISABLE);
         DMA_ClearITPendingBit(DMA2_IT_TC3);
+        DMA2_Channel3->MADDR = (u32)(dmx_rx_buf[s_rx_write_idx]);
         DMA_SetCurrDataCounter(DMA2_Channel3, 514);
         DMA_Cmd(DMA2_Channel3, ENABLE);
     }
@@ -202,7 +239,10 @@ void DMX_DMA_RX_Init(void)
     //����DMA�����ַ
     DMA_InitStructure.DMA_PeripheralBaseAddr = (u32)(&UART4->DATAR); /* USART2->DATAR:0x40004404 */
     //���������˵�ַ
-    DMA_InitStructure.DMA_MemoryBaseAddr = (u32)(&dmx_rx_dat);
+    s_rx_write_idx = 0u;
+    s_rx_ready_idx = 0u;
+    s_rx_dirty     = 0u;
+    DMA_InitStructure.DMA_MemoryBaseAddr = (u32)(dmx_rx_buf[0]);
     //��������ΪԴͷ����Ŀ��DST(����ΪĿ��) SRC(����ΪԴͷ)
     DMA_InitStructure.DMA_DIR = DMA_DIR_PeripheralSRC;    //DST(����ΪĿ��) SRC(����ΪԴͷ)
     //����DMA���˴���
@@ -250,7 +290,10 @@ void DMX_DMA_TX_Init(void)
     //����DMA�����ַ
     DMA_InitStructure.DMA_PeripheralBaseAddr = (u32)(&UART4->DATAR); /* USART2->DATAR:0x40004404 */
     //���������˵�ַ
-    DMA_InitStructure.DMA_MemoryBaseAddr = (u32)(&dmx_tx_dat);
+    s_tx_active_idx = 0u;
+    s_tx_ready_idx  = 0u;
+    s_tx_need_prep  = 1u;
+    DMA_InitStructure.DMA_MemoryBaseAddr = (u32)(dmx_tx_buf[0]);
     //��������ΪԴͷ����Ŀ��DST(����ΪĿ��) SRC(����ΪԴͷ)
     DMA_InitStructure.DMA_DIR = DMA_DIR_PeripheralDST;    //DST(����ΪĿ��) SRC(����ΪԴͷ)
     //����DMA���˴���
@@ -305,6 +348,12 @@ void DMX_Init(void)
     GPIO_InitStruct.GPIO_Pin=GPIO_Pin_9;
     GPIO_InitStruct.GPIO_Speed=GPIO_Speed_50MHz;
     GPIO_Init(GPIOB, &GPIO_InitStruct);
+    GPIO_WriteBit(GPIOB, GPIO_Pin_9, Bit_RESET); /* 非发送模式一律默认拉低（接收/安全态） */
+
+    dmx_tx_buf[0][0] = 0u;
+    memcpy(&dmx_tx_buf[0][1], dmx_data, 512);
+    dmx_tx_buf[1][0] = 0u;
+    memcpy(&dmx_tx_buf[1][1], dmx_data, 512);
 
     //ѡ��DMX���ͻ��߽���
     if (CFG->gongzuo_moshi == GONGZUO_MODE_DMX_IN ||

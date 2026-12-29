@@ -206,19 +206,29 @@ u8 DevCfg_Apply(const device_cfg_t *p)
     CFG->gongzuo_moshi     = p->gongzuo_moshi;
 
     App_UpdateDmxBase();
-    App_ApplyParamBlock(&new_param);
-
-    if (need_reboot) {
-        App_EnterSafeState();
-    }
-
-    if(!App_SaveParams())
     {
-        /* Flash 失败时恢复 RAM，避免界面显示新配置、实际却仍使用旧网络参数。 */
-        memcpy(CFG, old_cfg, CFG_LEN);
-        App_UpdateDmxBase();
-        App_ApplyParamBlock(&old_param);
-        return DEV_ST_FLASH_ERR;
+        /* 仅当运动参数本身有变化时才重装参数，避免改设备名/IP/DMX地址时误停并重回零 8 路电机 */
+        u8 param_changed = (memcmp((const u8 *)&new_param + sizeof(u32),
+                                   (const u8 *)&old_param + sizeof(u32),
+                                   sizeof(new_param) - sizeof(u32) - 1u) != 0) ? 1u : 0u;
+        if (param_changed) {
+            App_ApplyParamBlock(&new_param);
+        }
+
+        if (need_reboot) {
+            App_EnterSafeState();
+        }
+
+        if(!App_SaveParams())
+        {
+            /* Flash 失败时恢复 RAM，避免界面显示新配置、实际却仍使用旧网络参数。 */
+            memcpy(CFG, old_cfg, CFG_LEN);
+            App_UpdateDmxBase();
+            if (param_changed) {
+                App_ApplyParamBlock(&old_param);
+            }
+            return DEV_ST_FLASH_ERR;
+        }
     }
 
     printf("DevCfg: %d.%d.%d.%d dmx=%d mode=%d type=%d\r\n",
@@ -491,6 +501,7 @@ void UDP_Debug_Recv(struct _SOCK_INF *socinf, u32 ipaddr, u16 port, u8 *buf, u32
                 if (val >= 500 && val <= 25000) {
                     dmx_motors[id]._maxSpeed = (float)val;
                     Stepper_SetParam(id, (float)val, dmx_motors[id]._accel, dmx_motors[id]._accel * 1.25f);
+                    ShuMa_SyncParamCache();
                 }
                 break;
 
@@ -499,6 +510,7 @@ void UDP_Debug_Recv(struct _SOCK_INF *socinf, u32 ipaddr, u16 port, u8 *buf, u32
                 if (val >= 1000 && val <= 50000) {
                     dmx_motors[id]._accel = (float)val;
                     Stepper_SetParam(id, dmx_motors[id]._maxSpeed, (float)val, (float)val * 1.25f);
+                    ShuMa_SyncParamCache();
                 }
                 break;
 
@@ -506,6 +518,7 @@ void UDP_Debug_Recv(struct _SOCK_INF *socinf, u32 ipaddr, u16 port, u8 *buf, u32
             case 3:
                 if (val >= 300 && val <= 2500) {
                     dmx_motors[id]._ZeroSpeed = (float)val;
+                    ShuMa_SyncParamCache();
                 }
                 break;
 
@@ -526,12 +539,14 @@ void UDP_Debug_Recv(struct _SOCK_INF *socinf, u32 ipaddr, u16 port, u8 *buf, u32
             case 5:
                 if (val >= 0 && val <= 2000) {
                     dmx_motors[id].pre_zero_offset = val;
+                    ShuMa_SyncParamCache();
                 }
                 break;
 
             /* 6：上电自动归零 (1=是, 0=否) */
             case 6:
                 dmx_motors[id].auto_zero = (val != 0) ? 1 : 0;
+                ShuMa_SyncParamCache();
                 break;
 
             default:

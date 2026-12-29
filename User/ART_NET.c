@@ -14,6 +14,7 @@
 #include "app_mode.h"
 #include "ch32v30x_it.h"
 #include "web_server.h"
+#include "DMX512.h"
 
 #define UDP_RECE_BUF_LEN 1472
 #define UDP_SOCKET_BUF_COUNT 2u  /* 配置口(Socket 0)、Art-Net(Socket 1)；调试口使用独立缓冲 */
@@ -221,35 +222,45 @@ void TIM7_Init(void)
 u8 ParseConfigbuf(u8 *buf, u32 ipaddr, u32 packet_len)
 {
     u32 len;
-    net_comm_t *net;
+    const net_comm_t *req;
+    net_comm_t *resp;
+    static u8 s_cfg_tx_buf[sizeof(net_comm_t)] __attribute__((aligned(4)));
     static u8 old_cfg[CFG_LEN];
     static motor_param_cfg_t keep;
 
     if(buf == NULL || packet_len < 24u) return 0; /* flag/cmd/MAC/len 完整后再访问 */
-    net = (net_comm_t *)buf;
-    if(memcmp(net->flag, NET_MODULE_FLAG, sizeof(NET_MODULE_FLAG) - 1) != 0) return 0;
+    req = (const net_comm_t *)buf;
+    if(memcmp(req->flag, NET_MODULE_FLAG, sizeof(NET_MODULE_FLAG) - 1) != 0) return 0;
 
-    switch(net->cmd)
+    /* 使用独立静态发送缓冲组包，绝不向 WCHNET 接收环形缓冲回写导致越界 */
+    memset(s_cfg_tx_buf, 0, sizeof(s_cfg_tx_buf));
+    resp = (net_comm_t *)s_cfg_tx_buf;
+    memcpy(resp->flag, req->flag, sizeof(resp->flag));
+    resp->cmd = req->cmd;
+    memcpy(resp->id, req->id, sizeof(resp->id));
+    resp->len = req->len;
+
+    switch(req->cmd)
     {
     case NET_MODULE_CMD_SEARCH:
-        memcpy(net->id, MACAddr, 6);
-        memcpy(net->dat, Configbuf, CFG_LEN);
+        memcpy(resp->id, MACAddr, 6);
+        memcpy(resp->dat, Configbuf, CFG_LEN);
         len = sizeof(net_comm_t);
-        WCHNET_SocketUdpSendTo(SocketId_UDP, buf, &len, (u8 *)&ipaddr, brocastPort);
+        WCHNET_SocketUdpSendTo(SocketId_UDP, s_cfg_tx_buf, &len, (u8 *)&ipaddr, brocastPort);
         return 0;
 
     case NET_MODULE_CMD_GET:
-        if(memcmp(net->id, MACAddr, 6) != 0) return 0;
-        memcpy(net->dat, Configbuf, CFG_LEN);
+        if(memcmp(req->id, MACAddr, 6) != 0) return 0;
+        memcpy(resp->dat, Configbuf, CFG_LEN);
         len = sizeof(net_comm_t);
-        WCHNET_SocketUdpSendTo(SocketId_UDP, buf, &len, (u8 *)&ipaddr, brocastPort);
+        WCHNET_SocketUdpSendTo(SocketId_UDP, s_cfg_tx_buf, &len, (u8 *)&ipaddr, brocastPort);
         return 0;
 
     case NET_MODULE_CMD_SET:
     {
         peizhi_cfg_t incoming;
-        if(packet_len < sizeof(net_comm_t) || memcmp(net->id, MACAddr, 6) != 0) return 0;
-        memcpy(&incoming, net->dat, CFG_LEN);
+        if(packet_len < sizeof(net_comm_t) || memcmp(req->id, MACAddr, 6) != 0) return 0;
+        memcpy(&incoming, req->dat, CFG_LEN);
         incoming.shebei_name[sizeof(incoming.shebei_name) - 1u] = '\0';
         if(!Cfg_ValidatePage(&incoming, 1u))
         {
@@ -265,7 +276,7 @@ u8 ParseConfigbuf(u8 *buf, u32 ipaddr, u32 packet_len)
         }
         App_EnterSafeState();
         memcpy(old_cfg, Configbuf, CFG_LEN);
-        net->len = 0;
+        resp->len = 0;
         memcpy(Configbuf, &incoming, CFG_LEN);
         if(!ARTNET_SaveConfigEx((const u8 *)&keep, (u32)sizeof(keep)))
         {
@@ -273,20 +284,20 @@ u8 ParseConfigbuf(u8 *buf, u32 ipaddr, u32 packet_len)
             printf("UDP50000 SET failed: flash write error\r\n");
             return 0; /* 保存失败不重启，避免设备按未落盘配置失联 */
         }
-        net->cmd = NET_MODULE_CMD_SET;
+        resp->cmd = NET_MODULE_CMD_SET;
         len = sizeof(net_comm_t);
-        WCHNET_SocketUdpSendTo(SocketId_UDP, buf, &len, (u8 *)&ipaddr, brocastPort);
+        WCHNET_SocketUdpSendTo(SocketId_UDP, s_cfg_tx_buf, &len, (u8 *)&ipaddr, brocastPort);
         App_ScheduleReboot(80u);
         return 0;
     }
 
     case NET_MODULE_CMD_RESET:
-        if(memcmp(net->id, MACAddr, 6) != 0) return 0;
+        if(memcmp(req->id, MACAddr, 6) != 0) return 0;
         App_EnterSafeState();
         if(!ARTNET_FactoryDefaults()) return 0;
-        net->cmd = NET_MODULE_CMD_RESET;
+        resp->cmd = NET_MODULE_CMD_RESET;
         len = sizeof(net_comm_t);
-        WCHNET_SocketUdpSendTo(SocketId_UDP, buf, &len, (u8 *)&ipaddr, brocastPort);
+        WCHNET_SocketUdpSendTo(SocketId_UDP, s_cfg_tx_buf, &len, (u8 *)&ipaddr, brocastPort);
         App_ScheduleReboot(80u);
         return 0;
 
@@ -862,6 +873,7 @@ void ARTNET_Init(void)
 
 void ARTNET_LOOP(void)
 {
+    DMX_Poll();
     WCHNET_MainTask();
     if(WCHNET_QueryGlobalInt())
     {
