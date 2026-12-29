@@ -215,7 +215,9 @@ void CFG_ERASE(u32 Page_Address, u32 Length);
 FLASH_Status CFG_WRITE(u32 StartAddr, const u8 *Buffer, u32 Length);
 void ARTNET_ReadParam(void *buf, u32 len);                        /* 读取参数块 */
 u8 ARTNET_ParamChecksum(const motor_param_cfg_t *p);               /* 参数块 XOR 校验 */
+u32 ARTNET_SaveCooldownLeftMs(void);                             /* 距下次可写 Flash 剩余毫秒数 */
 u8 ARTNET_SaveConfigEx(const u8 *param, u32 len);                /* 完整写入并回读校验，1=成功 */
+u8 ARTNET_SaveConfigExUrgent(const u8 *param, u32 len);          /* 关键单次操作（250ms 最小间隔），1=成功 */
 u8 ARTNET_FactoryDefaults(void);                                 /* 默认配置+默认参数，1=成功 */
 u8 Cfg_ValidateIp(const u8 ip[4], u8 allow_zero);                /* IPv4 合法性校验 */
 u8 Cfg_ValidateMask(const u8 mask[4]);                           /* 连续子网掩码校验 */

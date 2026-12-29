@@ -26,6 +26,7 @@ extern uint32_t volatile LocalTime;
 
 static uint8_t s_type = SHEBEI_TYPE_DIGITAL;
 static uint8_t s_dmx_fail_active = 0;
+static uint8_t s_dmx_ever_seen = 0;
 static uint8_t s_reboot_pending = 0;
 static uint32_t s_reboot_start_ms = 0;
 static uint32_t s_reboot_delay_ms = 0;
@@ -52,7 +53,13 @@ const char *App_GetResetCause(void)
 void App_TouchControlActivity(void)
 {
     Dmx_update_time = LocalTime;
+    s_dmx_ever_seen = 1u;
     s_dmx_fail_active = 0;
+}
+
+uint8_t App_HasControlActivity(void)
+{
+    return s_dmx_ever_seen;
 }
 
 uint8_t App_IsFailSafeActive(void)
@@ -98,6 +105,16 @@ void App_EnterSafeState(void)
 
 static uint8_t App_ServiceFailSafe(void)
 {
+    if (Dmx_update_time != 0u) s_dmx_ever_seen = 1u;
+
+    /* 数码量板刚上电尚未收到任何 DMX/Art-Net/手动指令前，允许开机自动归零完整走完，
+       避免 t=1s 误触发安全停机并把 8 路误报为归零超时。 */
+    if (s_type == SHEBEI_TYPE_DIGITAL && !s_dmx_ever_seen)
+    {
+        s_dmx_fail_active = 0;
+        return 0;
+    }
+
     if((uint32_t)(LocalTime - Dmx_update_time) > APP_DMX_TIMEOUT_MS)
     {
         if(!s_dmx_fail_active) App_EnterSafeState();
@@ -244,12 +261,11 @@ static void App_RunDigital (void) {
         ARTNET_LOOP();
         App_ServicePendingReboot();
         fail = App_ServiceFailSafe();
-        if(!fail) {
-            App_PlanTick(&t_plan);                   /* 全工程唯一速度规划入口 */
-            if ((uint32_t)(g_ms_tick - t_io) >= APP_SLOW_MS) {
-                t_io = g_ms_tick;
-                ShuMaLoop();                          /* 30ms 角度 / 归零状态机 */
-            }
+        /* 速度规划与归零状态机始终推进，不因 DMX 断线阻塞归零；DMX 控制在 ShuMaLoop 内部按 !fail 门控 */
+        App_PlanTick(&t_plan);
+        if ((uint32_t)(g_ms_tick - t_io) >= APP_SLOW_MS) {
+            t_io = g_ms_tick;
+            ShuMaLoop();
         }
         App_MotorLedTick(&t_mled, 1u, fail);
         App_LedTick(&t_led);
@@ -331,13 +347,32 @@ void App_ApplyParamBlock (const motor_param_cfg_t *src) {
     /* 1/2 类型没有运动参数，收到什么都不生效 */
 }
 
-u8 App_SaveParams (void) {
-    if (s_type == SHEBEI_TYPE_TIAOQUAN) return TqSaveParams();
-    if (s_type == SHEBEI_TYPE_DIGITAL)  return ShuMa_SaveParams();
+static u8 App_SaveParamsImpl(u8 urgent) {
+    if (s_type == SHEBEI_TYPE_TIAOQUAN) {
+        motor_param_cfg_t p;
+        TqFillParamBlock(&p);
+        return urgent ? ARTNET_SaveConfigExUrgent((const u8 *)&p, (u32)sizeof(p))
+                      : TqSaveParams();
+    }
+    if (s_type == SHEBEI_TYPE_DIGITAL) {
+        motor_param_cfg_t p;
+        ShuMa_FillParamBlock(&p);
+        return urgent ? ARTNET_SaveConfigExUrgent((const u8 *)&p, (u32)sizeof(p))
+                      : ShuMa_SaveParams();
+    }
 
     /* 1/2 类型：整页擦写时把原来的参数块写回去，别让 ShuMa 的参数被清掉 */
     motor_param_cfg_t keep;
     ARTNET_ReadParam(&keep, (u32)sizeof(keep));
     if (keep.magic != PARAM_MAGIC) keep = Default_param_cfg;
-    return ARTNET_SaveConfigEx((const u8 *)&keep, (u32)sizeof(keep));
+    return urgent ? ARTNET_SaveConfigExUrgent((const u8 *)&keep, (u32)sizeof(keep))
+                  : ARTNET_SaveConfigEx((const u8 *)&keep, (u32)sizeof(keep));
+}
+
+u8 App_SaveParams (void) {
+    return App_SaveParamsImpl(0u);
+}
+
+u8 App_SaveParamsUrgent (void) {
+    return App_SaveParamsImpl(1u);
 }

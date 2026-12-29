@@ -359,6 +359,11 @@ void WCHNET_UdpServerRecv(struct _SOCK_INF *socinf, u32 ipaddr, u16 port, u8 *bu
                    (hdr + dmx_len) <= len)
                 {
                     memcpy(dmx_data, buf + hdr, dmx_len);
+                    /* 短包尾段清零，避免未更新的通道残留上一帧陈旧值 */
+                    if(dmx_len < (u32)MaxDataLength)
+                    {
+                        memset(dmx_data + dmx_len, 0, (u32)MaxDataLength - dmx_len);
+                    }
                     Dmx_update_time = LocalTime;
                 }
             }
@@ -675,7 +680,15 @@ u8 Cfg_ValidatePage(const peizhi_cfg_t *c, u8 check_type_range)
 static uint32_t s_last_flash_save_ms = 0;
 static u8 s_flash_save_done_once = 0;
 
-u8 ARTNET_SaveConfigEx(const u8 *param, u32 len)
+u32 ARTNET_SaveCooldownLeftMs(void)
+{
+    uint32_t elapsed;
+    if(!s_flash_save_done_once) return 0u;
+    elapsed = (uint32_t)(g_ms_tick - s_last_flash_save_ms);
+    return (elapsed < 2000u) ? (2000u - elapsed) : 0u;
+}
+
+static u8 ARTNET_SaveConfigImpl(const u8 *param, u32 len, u32 min_gap_ms)
 {
     static u8 s_chk[sizeof(motor_param_cfg_t)] __attribute__((aligned(4)));
     FLASH_Status status = FLASH_COMPLETE;
@@ -700,8 +713,8 @@ u8 ARTNET_SaveConfigEx(const u8 *param, u32 len)
     }
     if(same_cfg && same_param) return 1u;
 
-    /* 写盘冷却限制（2s）：防止上位机异常重试/洪水包刷爆 Flash */
-    if(s_flash_save_done_once && (uint32_t)(g_ms_tick - s_last_flash_save_ms) < 2000u)
+    /* 写盘冷却限制：常规操作 2s（延迟保存会等待重试），关键单次操作 250ms 防洪水包 */
+    if(s_flash_save_done_once && (uint32_t)(g_ms_tick - s_last_flash_save_ms) < min_gap_ms)
     {
         printf("Flash save rate-limited\r\n");
         return 0;
@@ -761,6 +774,16 @@ u8 ARTNET_SaveConfigEx(const u8 *param, u32 len)
     return ok;
 }
 
+u8 ARTNET_SaveConfigEx(const u8 *param, u32 len)
+{
+    return ARTNET_SaveConfigImpl(param, len, 2000u);
+}
+
+u8 ARTNET_SaveConfigExUrgent(const u8 *param, u32 len)
+{
+    return ARTNET_SaveConfigImpl(param, len, 250u);
+}
+
 u8 ARTNET_FactoryDefaults(void)
 {
     u8 old_cfg[CFG_LEN];
@@ -771,7 +794,7 @@ u8 ARTNET_FactoryDefaults(void)
     memcpy(Configbuf, Default_cfg, CFG_LEN);
     p.magic = PARAM_MAGIC;
     p.check = ARTNET_ParamChecksum(&p);
-    ok = ARTNET_SaveConfigEx((const u8 *)&p, (u32)sizeof(p));
+    ok = ARTNET_SaveConfigExUrgent((const u8 *)&p, (u32)sizeof(p));
     if(!ok) memcpy(Configbuf, old_cfg, CFG_LEN);
     return ok;
 }

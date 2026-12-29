@@ -1,4 +1,5 @@
 #include "shumaliang.h"
+#include "app_mode.h"
 #include "ART_NET.h"
 #include <stdio.h>
 #include <string.h>
@@ -78,6 +79,7 @@ void ShuMa_StartZero(uint8_t id)
     dm->stop_hold = 0;
     dm->zero_start_ms = LocalTime;
     dm->zero_timed_out = 0;
+    dm->zero_invalid = 0;
     if(dm->pre_zero_offset > 0)
     {
         dm->_ZeroState = GUILING_PRE_OFFSET;
@@ -94,10 +96,19 @@ void ShuMa_FailSafeStop(void)
 {
     for(uint8_t i = 0; i < MOTOR_NUM; i++)
     {
+        /* 正在执行归零的轴允许继续归零完成（未找零前 DMX 值本身无意义），其余轴立即安全停车 */
+        if (dmx_motors[i]._ZeroState != GUILING_CHENGGONG &&
+            dmx_motors[i]._ZeroState != GUILING_STOPPED &&
+            !dmx_motors[i].stop_hold &&
+            !dmx_motors[i].zero_timed_out)
+        {
+            continue;
+        }
         Stepper_Stop(i);
         dmx_motors[i].stop_hold = 0;
         dmx_motors[i]._ZeroState = GUILING_CHENGGONG;
-        dmx_motors[i].zero_timed_out = 1; /* 断线停止后不得把原点状态误报为有效 */
+        dmx_motors[i].zero_timed_out = 0; /* 断线停机不是归零动作超时，避免双灯误报 5Hz 故障 */
+        dmx_motors[i].zero_invalid = 1;   /* 原点状态仍标为无效，提示重连后按需重新归零 */
     }
 }
 
@@ -150,6 +161,7 @@ void ShuMa_SetMotorParams(uint8_t id,
         dm->_ZeroState = GUILING_CHENGGONG;
         dm->zero_start_ms = LocalTime;
         dm->zero_timed_out = 0;
+        dm->zero_invalid = 0;
     }
 }
 
@@ -200,7 +212,7 @@ void ShuMa_FillParamBlock (motor_param_cfg_t *p) {
     p->check = ARTNET_ParamChecksum(p);
 }
 
-/* 整块覆盖：配置工具写入后立即生效（不动 Flash，落盘由 SaveParams 负责） */
+/* 整块覆盖：逐路比对，仅重装参数真正变化的那一路，避免改单路波及全部 8 路停机归零 */
 void ShuMa_ApplyParamBlock (const motor_param_cfg_t *src) {
     u8 i;
     s_param_cfg = *src;
@@ -208,7 +220,17 @@ void ShuMa_ApplyParamBlock (const motor_param_cfg_t *src) {
     s_param_cfg.check = ARTNET_ParamChecksum(&s_param_cfg);
     s_param_valid = 1;
     for (i = 0; i < MOTOR_NUM; i++) {
-        ShuMa_ApplyCfg(i);
+        DMX_Motor_Control_t *dm = &dmx_motors[i];
+        u8 changed = (dm->_maxPos != (uint32_t)src->xifen[i] ||
+                      (u16)dm->_maxSpeed != src->max_speed[i] ||
+                      (u16)dm->_accel != src->accel[i] ||
+                      (u16)dm->_ZeroSpeed != src->zero_speed[i] ||
+                      dm->zero_offset != (int32_t)src->zero_offset[i] ||
+                      dm->pre_zero_offset != (int32_t)src->pre_zero_offset[i] ||
+                      dm->auto_zero != src->auto_zero[i]) ? 1u : 0u;
+        if (changed) {
+            ShuMa_ApplyCfg(i);
+        }
     }
     s_dirty_mask = 0;   /* 已直接生效，别再让延迟重初始化覆盖一次 */
 }
@@ -372,6 +394,7 @@ static uint8_t Process_Zeroing (uint8_t id, uint8_t sensor_input) {
             m->target_pos  = home;
             dm->_ZeroState = GUILING_CHENGGONG;
             dm->zero_timed_out = 0;
+            dm->zero_invalid = 0;
             printf ("Motor %d zero OK, offset_pos=%ld\r\n", id, (long)home);
             return 1;
         }
@@ -506,6 +529,8 @@ static void ShuMa_HandlePending (void) {
         if (s_save_frames < 0xFFFF) s_save_frames++;
         if (s_reinit_mask == 0 && s_dirty_mask == 0 &&
             (((uint32_t)(LocalTime - s_save_tick) >= SAVE_DELAY_MS) || (s_save_frames >= SAVE_DELAY_MAX))) {
+            /* 处于 2s 写盘冷却期内时保留 s_save_req，到期自动补写，避免丢配置 */
+            if (ARTNET_SaveCooldownLeftMs() > 0u) return;
             s_save_req = 0;
             if(ShuMa_SaveParams()) printf("ShuMa params saved\r\n");
         }
@@ -538,6 +563,7 @@ static void ShuMa_WrapContinuous (uint8_t id) {
 // 主循环入口
 void ShuMaLoop (void) {
     u8 dmx_ok = ((u32)DMX_A + (u32)(MOTOR_NUM * 6u) <= 512u) ? 1u : 0u;
+    u8 allow_dmx = (App_HasControlActivity() && !App_IsFailSafeActive()) ? 1u : 0u;
     ShuMa_HandlePending();
 
     for (uint8_t i = 0; i < MOTOR_NUM; i++) {
@@ -547,8 +573,8 @@ void ShuMaLoop (void) {
         // 2. 滤波输入
         uint8_t stable_sensor = lingdian_filtered (i);
 
-        // 3. 归零与控制推进
-        if (dmx_ok && Process_Zeroing (i, stable_sensor)) {
+        // 3. 无论是否收到 DMX 都必须推进归零；归零完成后仅在有有效控制信号时跟随 DMX
+        if (Process_Zeroing (i, stable_sensor) && dmx_ok && allow_dmx) {
             Process_DMX_Control (i, &dmx_data[DMX_A + i * 6]);
         }
     }

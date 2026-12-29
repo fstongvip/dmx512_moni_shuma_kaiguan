@@ -92,7 +92,11 @@ void TqApplyParamBlock (const motor_param_cfg_t *src) {
     s_param_cfg.magic = PARAM_MAGIC;
     s_param_cfg.check = ARTNET_ParamChecksum(&s_param_cfg);
     s_param_valid = 1;
-    for (uint8_t i = 0; i < MOTOR_NUM; i++) Tq_ApplyCfg(i);
+    for (uint8_t i = 0; i < MOTOR_NUM; i++) {
+        if (tq_axes[i].pulses != src->xifen[i] || tq_axes[i].speed != src->max_speed[i]) {
+            Tq_ApplyCfg(i);
+        }
+    }
 }
 
 u8 TqSaveParams (void) {
@@ -194,6 +198,8 @@ static void Tq_HandlePending (void) {
     if (s_save_req) {
         if (s_save_frames < 0xFFFF) s_save_frames++;
         if (((uint32_t)(LocalTime - s_save_tick) >= SAVE_DELAY_MS) || (s_save_frames >= SAVE_DELAY_MAX)) {
+            /* 处于 2s 写盘冷却期内时保留 s_save_req，到期自动补写，避免丢配置 */
+            if (ARTNET_SaveCooldownLeftMs() > 0u) return;
             s_save_req = 0;
             if(TqSaveParams()) printf("TiaoQuan params saved\r\n");
         }

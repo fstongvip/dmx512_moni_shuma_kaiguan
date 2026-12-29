@@ -3,12 +3,13 @@
 #include "ART_NET.h"
 #include <string.h>
 #include "DMX512.h"
-/* 双缓冲消除 TIM6 / DMA2_Channel3 中断内的 512B memcpy，显著降低 TIM2 步进脉冲抖动 */
-static u8 dmx_rx_buf[2][514];
+/* RX 三缓冲 + TX 双缓冲：彻底消除中断内 512B memcpy，且保证 DMA 绝不覆盖主循环正在读取的帧 */
+#define DMX_RX_NONE_IDX  0xFFu
+static u8 dmx_rx_buf[3][514];
 static u8 dmx_tx_buf[2][513];
 static volatile u8 s_rx_write_idx = 0u;
-static volatile u8 s_rx_ready_idx = 0u;
-static volatile u8 s_rx_dirty     = 0u;
+static volatile u8 s_rx_ready_idx = DMX_RX_NONE_IDX;
+static volatile u8 s_rx_read_idx  = DMX_RX_NONE_IDX;
 static volatile u8 s_tx_active_idx = 0u;
 static volatile u8 s_tx_ready_idx  = 0u;
 static volatile u8 s_tx_need_prep  = 1u;
@@ -51,17 +52,25 @@ void DMX_SendData(void)
     s_tx_need_prep = 1u;         /* 通知主循环准备下一帧发送缓冲 */
 }
 
-/* 主循环中搬运 DMX 帧（RX 双缓冲提交 / TX 下一帧预装），零中断阻塞 */
+/* 主循环中搬运 DMX 帧（RX 三缓冲零撕裂提交 / TX 下一帧预装），零中断阻塞 */
 void DMX_Poll(void)
 {
-    if (s_rx_dirty) {
+    if (s_rx_ready_idx != DMX_RX_NONE_IDX) {
         u8 idx;
         uint32_t dma_en = NVIC_GetStatusIRQ(DMA2_Channel3_IRQn);
         if (dma_en) NVIC_DisableIRQ(DMA2_Channel3_IRQn);
         idx = s_rx_ready_idx;
-        s_rx_dirty = 0u;
+        s_rx_ready_idx = DMX_RX_NONE_IDX;
+        s_rx_read_idx  = idx;
         if (dma_en) NVIC_EnableIRQ(DMA2_Channel3_IRQn);
-        memcpy(dmx_data, dmx_rx_buf[idx] + 2, 512);
+
+        if (idx < 3u) {
+            memcpy(dmx_data, dmx_rx_buf[idx] + 2, 512);
+        }
+
+        if (dma_en) NVIC_DisableIRQ(DMA2_Channel3_IRQn);
+        s_rx_read_idx = DMX_RX_NONE_IDX;
+        if (dma_en) NVIC_EnableIRQ(DMA2_Channel3_IRQn);
     }
 
     if (s_tx_need_prep) {
@@ -113,14 +122,15 @@ void DMA2_Channel3_IRQHandler(void)
     DMA_ClearITPendingBit(DMA2_IT_TC3);
     {
         u8 done = s_rx_write_idx;
-        u8 next = (u8)(done ^ 1u);
+        u8 next = 0u;
+        /* 从 3 块缓冲中挑一块既不是刚写完的 done、也不是主循环正在拷的 s_rx_read_idx */
+        while (next == done || next == s_rx_read_idx) next++;
         s_rx_write_idx = next;
         DMA_Cmd(DMA2_Channel3, DISABLE);
         DMA2_Channel3->MADDR = (u32)(dmx_rx_buf[next]);
         DMA_SetCurrDataCounter(DMA2_Channel3, 514);
         DMA_Cmd(DMA2_Channel3, ENABLE);
         s_rx_ready_idx = done;
-        s_rx_dirty = 1u;
         Dmx_update_time = LocalTime;
     }
 }
@@ -240,8 +250,8 @@ void DMX_DMA_RX_Init(void)
     DMA_InitStructure.DMA_PeripheralBaseAddr = (u32)(&UART4->DATAR); /* USART2->DATAR:0x40004404 */
     //���������˵�ַ
     s_rx_write_idx = 0u;
-    s_rx_ready_idx = 0u;
-    s_rx_dirty     = 0u;
+    s_rx_ready_idx = DMX_RX_NONE_IDX;
+    s_rx_read_idx  = DMX_RX_NONE_IDX;
     DMA_InitStructure.DMA_MemoryBaseAddr = (u32)(dmx_rx_buf[0]);
     //��������ΪԴͷ����Ŀ��DST(����ΪĿ��) SRC(����ΪԴͷ)
     DMA_InitStructure.DMA_DIR = DMA_DIR_PeripheralSRC;    //DST(����ΪĿ��) SRC(����ΪԴͷ)

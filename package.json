@@ -1,0 +1,12 @@
+{
+  "name": "dmx512-controller-web-preview",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-dependency local preview server for the embedded Web UI inside User/web_server.c (CH32V307VCT6 firmware repo).",
+  "scripts": {
+    "dev": "node preview-server.mjs",
+    "start": "node preview-server.mjs",
+    "build": "node --check preview-server.mjs"
+  }
+}

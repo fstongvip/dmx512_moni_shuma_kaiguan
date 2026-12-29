@@ -634,7 +634,7 @@ static void Handle_ApiStatus(void)
             }
             else
             {
-                zero_ok = (dmx_motors[i]._ZeroState == GUILING_CHENGGONG && !dmx_motors[i].zero_timed_out) ? 1u : 0u;
+                zero_ok = (dmx_motors[i]._ZeroState == GUILING_CHENGGONG && !dmx_motors[i].zero_timed_out && !dmx_motors[i].zero_invalid) ? 1u : 0u;
                 mode = (u8)motors[i].mode;
                 max_pos = dmx_motors[i]._maxPos;
             }

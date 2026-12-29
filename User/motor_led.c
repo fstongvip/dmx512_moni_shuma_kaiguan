@@ -144,7 +144,25 @@ void MotorLed_Update(uint8_t is_digital, uint8_t fail_safe)
     for (uint8_t i = 0; i < MOTOR_NUM; i++) {
         const Stepper_t *m = &motors[i];
 
-        /* 2. DMX/Art-Net 断线安全停机：双灯同步心跳闪（避免 8 路同时急闪） */
+        if (is_digital) {
+            const DMX_Motor_Control_t *dm = &dmx_motors[i];
+
+            /* 2. 归零真实超时故障（30s）：左右交替 5Hz 急闪 */
+            if (dm->zero_timed_out) {
+                s_pul_phase[i] = 0u;
+                mled_set_pair(i, alarm_phase, (uint8_t)(!alarm_phase));
+                continue;
+            }
+
+            /* 3. 归零进行中（即使无 DMX 也独立完成）：双灯同步 2Hz 闪烁 */
+            if (dm->_ZeroState != GUILING_CHENGGONG && !dm->stop_hold) {
+                s_pul_phase[i] = 0u;
+                mled_set_pair(i, zero_on, zero_on);
+                continue;
+            }
+        }
+
+        /* 4. DMX/Art-Net 断线安全停机：双灯同步心跳闪 */
         if (fail_safe) {
             s_pul_phase[i] = 0u;
             mled_set_pair(i, fs_on, fs_on);
@@ -154,24 +172,10 @@ void MotorLed_Update(uint8_t is_digital, uint8_t fail_safe)
         if (is_digital) {
             const DMX_Motor_Control_t *dm = &dmx_motors[i];
 
-            /* 3. 归零超时故障：左右交替 5Hz 急闪 */
-            if (dm->zero_timed_out) {
-                s_pul_phase[i] = 0u;
-                mled_set_pair(i, alarm_phase, (uint8_t)(!alarm_phase));
-                continue;
-            }
-
-            /* 4. 手动停止锁：左灯每 1.6s 双闪，右灯灭 */
+            /* 5. 手动停止锁：左灯每 1.6s 双闪，右灯灭 */
             if (dm->stop_hold) {
                 s_pul_phase[i] = 0u;
                 mled_set_pair(i, hold_on, 0u);
-                continue;
-            }
-
-            /* 5. 归零进行中：双灯同步 2Hz 闪烁 */
-            if (dm->_ZeroState != GUILING_CHENGGONG) {
-                s_pul_phase[i] = 0u;
-                mled_set_pair(i, zero_on, zero_on);
                 continue;
             }
         }

@@ -28,6 +28,7 @@ void    App_UpdateDmxBase(void);         /* 由 CFG->dmx_start_addr 重算 DMX_A
 uint8_t App_DmxWindowOk(void);          /* 当前类型所需 DMX 窗口是否合法 */
 void    App_EnterSafeState(void);        /* 停止当前类型全部输出并清空 DMX 数据 */
 void    App_TouchControlActivity(void); /* 网页/UDP 手动控制刷新活动时间，避免被 1s 断线保护清零 */
+uint8_t App_HasControlActivity(void);   /* 1 = 上电后至少收到过一次 DMX/Art-Net/手动控制 */
 uint8_t App_IsFailSafeActive(void);     /* 1 = 当前处于 DMX 超时安全停机态 */
 void    App_ScheduleReboot(uint32_t delay_ms); /* 非阻塞延迟重启（让网络发完应答再复位） */
 uint8_t App_IsRebootPending(void);      /* 1 = 正在等待延迟重启 */
@@ -37,5 +38,6 @@ const char *App_GetResetCause(void);    /* 最近一次复位原因字符串 */
 void    App_FillParamBlock(motor_param_cfg_t *p);
 void    App_ApplyParamBlock(const motor_param_cfg_t *src);
 u8      App_SaveParams(void);
+u8      App_SaveParamsUrgent(void);
 
 #endif

@@ -37,7 +37,8 @@ typedef struct {
     uint8_t  stop_hold;        // 1=手动停止锁：DMX 控制不再启动该电机
     uint8_t  hold_snap[5];     // 停车时锁存的 5 个控制通道，任一通道变化即自动解锁
     uint32_t zero_start_ms;    // 本轮归零开始时间
-    uint8_t  zero_timed_out;   // 1=归零超时，已停止并等待新命令
+    uint8_t  zero_timed_out;   // 1=归零动作真实超时（30s），需报警
+    uint8_t  zero_invalid;     // 1=断线安全停机导致原点失效（非超时故障）
 } DMX_Motor_Control_t;
 
 extern DMX_Motor_Control_t dmx_motors[MOTOR_NUM];

@@ -160,6 +160,30 @@ void DevCfg_Fill(device_cfg_t *p)
     }
 }
 
+/* 仅比较各板型实际使用的参数字段（忽略 magic / rsv[3] / check），防止保留字节非 0 误触发重装 */
+static u8 param_has_diff(u8 type, const motor_param_cfg_t *a, const motor_param_cfg_t *b)
+{
+    if (type == SHEBEI_TYPE_SWITCH || type == SHEBEI_TYPE_ANALOG) return 0u;
+    if (type == SHEBEI_TYPE_TIAOQUAN) {
+        for (u8 i = 0; i < MOTOR_NUM; i++) {
+            if (a->xifen[i] != b->xifen[i] || a->max_speed[i] != b->max_speed[i]) return 1u;
+        }
+        return 0u;
+    }
+    for (u8 i = 0; i < MOTOR_NUM; i++) {
+        if (a->xifen[i]           != b->xifen[i]           ||
+            a->max_speed[i]       != b->max_speed[i]       ||
+            a->accel[i]           != b->accel[i]           ||
+            a->zero_speed[i]      != b->zero_speed[i]      ||
+            a->zero_offset[i]     != b->zero_offset[i]     ||
+            a->pre_zero_offset[i] != b->pre_zero_offset[i] ||
+            a->auto_zero[i]       != b->auto_zero[i]) {
+            return 1u;
+        }
+    }
+    return 0u;
+}
+
 /* 写：校验 -> 立即生效 -> 整页落盘；返回 status */
 u8 DevCfg_Apply(const device_cfg_t *p)
 {
@@ -207,19 +231,21 @@ u8 DevCfg_Apply(const device_cfg_t *p)
 
     App_UpdateDmxBase();
     {
-        /* 仅当运动参数本身有变化时才重装参数，避免改设备名/IP/DMX地址时误停并重回零 8 路电机 */
-        u8 param_changed = (memcmp((const u8 *)&new_param + sizeof(u32),
-                                   (const u8 *)&old_param + sizeof(u32),
-                                   sizeof(new_param) - sizeof(u32) - 1u) != 0) ? 1u : 0u;
+        /* 仅当运动参数本身有变化时才重装参数，避免改设备名/IP/DMX地址或保留字时误停并重回零 8 路电机 */
+        u8 param_changed = param_has_diff(App_GetType(), &new_param, &old_param);
+        u8 save_ok;
         if (param_changed) {
             App_ApplyParamBlock(&new_param);
         }
 
         if (need_reboot) {
             App_EnterSafeState();
+            save_ok = App_SaveParamsUrgent();
+        } else {
+            save_ok = App_SaveParams();
         }
 
-        if(!App_SaveParams())
+        if(!save_ok)
         {
             /* Flash 失败时恢复 RAM，避免界面显示新配置、实际却仍使用旧网络参数。 */
             memcpy(CFG, old_cfg, CFG_LEN);
@@ -251,7 +277,7 @@ u8 DevCfg_SwitchType(u8 new_type)
     old_type = CFG->shebeileixing;
     App_EnterSafeState();
     CFG->shebeileixing = new_type;
-    if (!App_SaveParams()) {
+    if (!App_SaveParamsUrgent()) {
         CFG->shebeileixing = old_type;
         return DEV_ST_FLASH_ERR;
     }
@@ -331,7 +357,7 @@ void UDP_Debug_Recv(struct _SOCK_INF *socinf, u32 ipaddr, u16 port, u8 *buf, u32
                 pkg->motors[i].pos        = motors[i].current_pos;
                 pkg->motors[i].target     = motors[i].target_pos;
                 pkg->motors[i].speed      = motors[i].is_running ? (int32_t)motors[i].cur_speed : 0;
-                pkg->motors[i].zero_ok    = (dmx_motors[i]._ZeroState == GUILING_CHENGGONG && !dmx_motors[i].zero_timed_out) ? 1 : 0;
+                pkg->motors[i].zero_ok    = (dmx_motors[i]._ZeroState == GUILING_CHENGGONG && !dmx_motors[i].zero_timed_out && !dmx_motors[i].zero_invalid) ? 1 : 0;
                 pkg->motors[i].is_running = motors[i].is_running ? 1 : 0;
                 pkg->motors[i].mode       = motors[i].mode;
                 pkg->motors[i].max_pos    = dmx_motors[i]._maxPos;
@@ -648,6 +674,10 @@ void UDP_Debug_Recv(struct _SOCK_INF *socinf, u32 ipaddr, u16 port, u8 *buf, u32
         s_send_buf[0] = DEV_CMD_ACK;
         s_send_buf[1] = st;
         UDP_Debug_Reply(sockid, ipaddr, port, 2);
+        if (st == DEV_ST_NEED_REBOOT) {
+            printf("Factory restored, schedule restart\r\n");
+            App_ScheduleReboot(80u);
+        }
     }
     /* 14. 'b' : 重启设备（改 IP / 类型后生效） */
     else if (cmd == 'b') {
